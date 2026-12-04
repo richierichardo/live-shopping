@@ -30,13 +30,15 @@ export type BodyFrame = {
 export const TRYON_FIXTURES = {
   target: "/fixtures/U%20need%20IT%20team%20Dm.mp4",
   failed: "/fixtures/hasil%20gagal.mp4",
+  vid20261204: "/fixtures/VID_20261204_114431.mp4",
 } as const;
 
-export type TryOnVideoSource = "live" | "target" | "failed";
+export type TryOnVideoSource = "live" | "target" | "failed" | "vid20261204";
 
 export function fixtureUrlForSource(source: TryOnVideoSource): string | null {
   if (source === "target") return TRYON_FIXTURES.target;
   if (source === "failed") return TRYON_FIXTURES.failed;
+  if (source === "vid20261204") return TRYON_FIXTURES.vid20261204;
   return null;
 }
 

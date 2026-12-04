@@ -10,18 +10,30 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Product intent and current milestone
 The product goal is a local live virtual try-on where a garment follows the user and visually covers the original clothing within supported conditions.
 
-Current milestone: validate the tracked landmarks and the actual upper-body 3D skeleton before continuing garment fitting.
+Current milestone: Phase 1 only — latency, clocks, and metrics. The existing garment mesh stays available as a diagnostic, not as the next feature.
 
-Default development view: webcam, tracked landmarks, and projected actual skeleton joints with distinct colors and a legend. Keep garment rendering available for later comparison, but hide it in skeleton diagnostics.
+Work Phase 1 only right now. Keep the available garment as a diagnostic tool. After implementation and checks, report the evidence and its pass status for QA review. Phase 2 starts only after the Phase 1 result is reviewed. Apply the same order through Phase 5. A passing test or build does not by itself verify visual quality or device performance.
 
-Current scope is one person, frontal poses and small body turns. Full side/back tracking is a later milestone until independently validated.
+| Phase | Work | Done when |
+|---|---|---|
+| 1 — Latency and metrics · ACTIVE | Correct timestamps and pose age, measure inference–filter–solver–render, separate inference and render schedules, reduce stacked smoothing, bound hold and recovery | Regression tests pass; response and jitter are compared before and after on the same input; any device benchmark that was not run is marked unverified |
+| 2 — Orientation and projection | Calibrate perspective against the webcam, correct torso rotation and scale on a small turn | Shoulder anchors stay aligned and the body/garment does not shrink incorrectly across the tested angle range |
+| 3 — 3D garment fitting | Clean up torso, shoulders, armpits, skin weights, sleeve length, and cuff placement | A plain garment follows the skeleton; seams stay connected; cuffs meet the wrists; volume looks plausible |
+| 4 — Coverage and occlusion | Cover original clothing in supported conditions; place the head, hands, and a phone in front or behind correctly | No large layering error on the test scenarios; the limit of original-clothing replacement is stated |
+| 5 — Look and demo readiness | Product texture, material, lighting, device testing, and garment selection | The demo is stable on the target device and every usage limit is recorded |
+
+The corrected skeleton remains the regression baseline in every phase. Each change must keep parent-then-child motion and segment lengths correct.
+
+Default development view: webcam, raw landmarks, filtered landmarks, and projected actual skeleton joints with distinct colors and a legend. Keep the current garment mesh available for diagnosis.
+
+Current scope is one person, frontal poses and small body turns. Full side and back tracking stay later until independently validated. Yaw gain/clamp and cuff-mesh fit are later work; a scheduling or filter change does not complete full orientation or garment deformation.
 
 The user's explicit task and constraints take precedence. Within that task, inspect these instructions and current code before editing. Treat earlier reviews as hypotheses to verify, not instructions to preserve incorrect behavior.
 Execution and scope
 - Implement and validate the authorized task; continue through routine reversible implementation decisions without repeated confirmation.
 - Preserve unrelated storefront, cart, checkout, order, and shipment behavior.
 - Make focused changes with an explicit reason and corresponding evidence.
-- Keep OrthographicCamera for the current skeleton milestone so solver changes can be compared against the baseline. Evaluate perspective as a separate follow-up.
+- Keep the runtime camera as the existing PerspectiveCamera, vertical FOV 55°. Orthographic helpers stay only for the older regression comparison. Do not switch the live camera back to orthographic during Phase 1.
 - Keep camera frames on-device. MediaPipe pretrained pose tracking is allowed. Fitting, retargeting, skinning, compositing, and rendering use local deterministic algorithms.
 - Generative image/video models, remote virtual try-on APIs, server GPU inference, training, and camera-frame uploads are outside the authorized architecture.
 - Preserve the generated Next.js instructions above.
@@ -58,7 +70,9 @@ Expose inference/render FPS separately; inference/render durations; pose age; pe
 
 Show tracked and actual skeleton joints together, with connecting error lines and a legend. Report missing or low-confidence landmarks separately from solver residuals.
 
-Diagnostics must describe the running pipeline. Report GPU/CPU and fallback only after successful initialization. Surface failures clearly.
+Diagnostics must describe the running pipeline. Report GPU/CPU and fallback only after successful initialization. Surface failures clearly. A main-thread inference fallback is a blocking schedule, not a nonblocking pipeline.
+
+Phase 1 metrics use one monotonic clock. A new observation timestamp changes only when an inference result from a new source frame is accepted. Repeated renders of the same pose do not reset pose age. Label renderer-call duration separately from solver time, source-frame age separately from motion-to-photon, and render FPS separately from inference FPS. Joint error against filtered landmarks is not an error against the raw observation. Show raw landmarks, filtered landmarks, and actual skeleton joints as three sets.
 Verification and acceptance
 Run relevant regression tests, typecheck, and build using repository scripts. Report unavailable or failed checks honestly.
 
@@ -94,4 +108,4 @@ Summarize:
 6. Milestone status: complete, partial, or blocked, supported by evidence.
 Keep the product description honest: live 3D garment preview. Size accuracy, realistic cloth fit, complete original-clothing removal, and full rotation support each require separate evidence.
 
-After this milestone, proceed according to the next authorized task: camera calibration, garment geometry/weights, then coverage and occlusion.
+The end target remains a virtual garment that looks worn and covers the original clothing in supported conditions. Finish Phase 1 and its QA review before Phase 2 (camera calibration and torso orientation), then garment fitting, coverage and occlusion, then demo look.

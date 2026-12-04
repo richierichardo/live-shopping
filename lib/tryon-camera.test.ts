@@ -11,10 +11,10 @@ import {
   perspectiveShoulderPlacement,
   projectWorldToStage,
   screenPointToRootLocal,
-  TRACKED_YAW_GAIN,
   TRACKED_YAW_LIMIT,
   trackedGroupYaw,
 } from "./tryon-camera";
+import { HOLD_LIMIT_MS } from "./tryon-track";
 
 const stageWidth = 400;
 const stageHeight = 360;
@@ -266,19 +266,19 @@ describe("screen-aligned arm targets", () => {
 describe("tracked yaw and held pose", () => {
   const degrees = (value: number) => (value * Math.PI) / 180;
 
-  it("rotates the group about 30 degrees and stops a 70 degree difference at 0.70 rad", () => {
-    const group = new THREE.Group();
-    group.rotation.y = trackedGroupYaw(degrees(30) / TRACKED_YAW_GAIN, 0);
-    expect(group.rotation.y).toBeCloseTo(degrees(30), 5);
-    group.rotation.y = trackedGroupYaw(degrees(70) / TRACKED_YAW_GAIN, 0);
-    expect(group.rotation.y).toBeCloseTo(TRACKED_YAW_LIMIT, 5);
-    group.rotation.y = trackedGroupYaw(-degrees(70) / TRACKED_YAW_GAIN, 0);
-    expect(group.rotation.y).toBeCloseTo(-TRACKED_YAW_LIMIT, 5);
-    group.rotation.y = trackedGroupYaw(0, 0);
-    expect(group.rotation.y).toBe(0);
+  it("reads a geometric shoulder direction and reports turns beyond the unchanged limit", () => {
+    for (const yaw of [-70, -30, 0, 30, 70]) {
+      const heading = trackedGroupYaw(
+        { x: 0, y: 0, z: 0 },
+        { x: 0.4 * Math.cos(degrees(yaw)), y: 0, z: 0.4 * Math.sin(degrees(yaw)) },
+      );
+      expect(heading.rawYaw).toBeCloseTo(degrees(yaw), 8);
+      expect(heading.yaw).toBeCloseTo(THREE.MathUtils.clamp(degrees(yaw), -TRACKED_YAW_LIMIT, TRACKED_YAW_LIMIT), 8);
+      expect(heading.status).toBe(Math.abs(yaw) <= 30 ? "supported" : "outside_supported_yaw");
+    }
   });
 
-  it("keeps the last projected joints after loss and a failed anchor, with a growing age", () => {
+  it("keeps the last projected joints until the hold limit, then drops them", () => {
     const hold = createHeldProjection();
     expect(hold.project(500)).toBeNull();
     const joints = [
@@ -291,10 +291,10 @@ describe("tracked yaw and held pose", () => {
     expect(lost?.reason).toBe("pose_held");
     expect(lost?.ageMs).toBe(400);
     expect(lost?.joints).toEqual(joints);
-    const anchorFailed = hold.project(2100);
-    expect(anchorFailed?.reason).toBe("pose_held");
-    expect(anchorFailed?.ageMs).toBe(1100);
-    expect(anchorFailed?.joints).toEqual(joints);
+    const atLimit = hold.project(1000 + HOLD_LIMIT_MS);
+    expect(atLimit?.reason).toBe("pose_held");
+    expect(atLimit?.ageMs).toBe(HOLD_LIMIT_MS);
+    expect(hold.project(1000 + HOLD_LIMIT_MS + 1)).toBeNull();
     hold.accept([{ label: "wrist.L", x: 40, y: 90 }], 3000);
     expect(hold.project(3000)?.joints).toEqual([{ label: "wrist.L", x: 40, y: 90 }]);
     expect(hold.project(3000)?.ageMs).toBe(0);

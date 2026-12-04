@@ -21,8 +21,8 @@ const ALL_HELD_JOINTS: HeldJoint[] = [
   "leftHip", "rightHip",
 ];
 
-export const HOLD_MS = 400;
-export const LOST_MS = 500;
+/** One hold budget for a copied joint, a held torso, and the frozen garment projection. */
+export const HOLD_LIMIT_MS = 500;
 export const SHOULDER_VIS_MIN = 0.45;
 export const HIP_VIS_MIN = 0.35;
 export const ARM_VIS_MIN = 0.35;
@@ -52,11 +52,28 @@ export type TrackPose = {
   };
 };
 
+/** Last time each joint was a real observation. A copied or filled joint keeps its previous time. */
+export type JointObservedAt = Record<HeldJoint, number | null>;
+
+export function emptyJointObservedAt(): JointObservedAt {
+  return {
+    leftShoulder: null,
+    rightShoulder: null,
+    leftElbow: null,
+    rightElbow: null,
+    leftWrist: null,
+    rightWrist: null,
+    leftHip: null,
+    rightHip: null,
+  };
+}
+
 export type TrackMemory = {
   lastGoodTorsoAt: number | null;
   lastPose: TrackPose | null;
   hipWidthPx: number;
   armHoldFrom: { L: number | null; R: number | null };
+  jointObservedAt: JointObservedAt;
 };
 
 export type TrackStep = {
@@ -67,6 +84,7 @@ export type TrackStep = {
   reasons: TrackingReason[];
   /** Joints copied or synthesized from an older pose. */
   heldJoints: HeldJoint[];
+  jointObservedAt: JointObservedAt;
 };
 
 export function createTrackMemory(): TrackMemory {
@@ -75,7 +93,13 @@ export function createTrackMemory(): TrackMemory {
     lastPose: null,
     hipWidthPx: 0,
     armHoldFrom: { L: null, R: null },
+    jointObservedAt: emptyJointObservedAt(),
   };
+}
+
+/** Hold reasons and a lost state stay out of proportion calibration. */
+export function acceptsFreshCalibration(state: TrackingState, reasons: readonly TrackingReason[]) {
+  return reasons.length === 0 && state !== "lost";
 }
 
 export function dtAlpha(dtSeconds: number, tauSeconds = 0.08) {
@@ -160,7 +184,21 @@ export function stepTracking(
     lastPose: memory.lastPose,
     hipWidthPx: memory.hipWidthPx,
     armHoldFrom: { ...memory.armHoldFrom },
+    jointObservedAt: { ...memory.jointObservedAt },
   };
+  const finish = (
+    pose: TrackPose | null,
+    state: TrackingState,
+    reasons: TrackingReason[],
+    heldJoints: HeldJoint[],
+  ): TrackStep => ({
+    memory: next,
+    pose,
+    state,
+    reasons,
+    heldJoints,
+    jointObservedAt: { ...next.jointObservedAt },
+  });
 
   if (raw && shouldersOk(raw) && (vis(raw.leftHip) >= HIP_VIS_MIN || vis(raw.rightHip) >= HIP_VIS_MIN)) {
     const pose = clonePose(raw);
@@ -194,7 +232,7 @@ export function stepTracking(
       }
       const started = next.armHoldFrom[side] ?? now;
       next.armHoldFrom[side] = started;
-      if (memory.lastPose && now - started <= HOLD_MS) {
+      if (memory.lastPose && now - started <= HOLD_LIMIT_MS) {
         copyJoint(pose, memory.lastPose, elbowKey);
         copyJoint(pose, memory.lastPose, wristKey);
         degraded = true;
@@ -205,17 +243,20 @@ export function stepTracking(
     holdArm("L");
     holdArm("R");
 
+    for (const key of ALL_HELD_JOINTS) {
+      if (!heldJoints.includes(key)) next.jointObservedAt[key] = now;
+    }
     next.lastGoodTorsoAt = now;
     next.lastPose = pose;
     const state: TrackingState = degraded ? "degraded" : calibrationReady ? "tracking" : "acquiring";
-    return { memory: next, pose, state, reasons, heldJoints };
+    return finish(pose, state, reasons, heldJoints);
   }
 
-  if (next.lastGoodTorsoAt != null && now - next.lastGoodTorsoAt <= LOST_MS) {
-    return { memory: next, pose: next.lastPose, state: "degraded", reasons: ["torso_held"], heldJoints: [...ALL_HELD_JOINTS] };
+  if (next.lastGoodTorsoAt != null && now - next.lastGoodTorsoAt <= HOLD_LIMIT_MS) {
+    return finish(next.lastPose, "degraded", ["torso_held"], [...ALL_HELD_JOINTS]);
   }
   if (next.lastGoodTorsoAt != null) {
-    return { memory: next, pose: next.lastPose, state: "lost", reasons: ["lost_timeout"], heldJoints: [...ALL_HELD_JOINTS] };
+    return finish(next.lastPose, "lost", ["lost_timeout"], [...ALL_HELD_JOINTS]);
   }
-  return { memory: next, pose: null, state: "acquiring", reasons: ["no_shoulders"], heldJoints: [] };
+  return finish(null, "acquiring", ["no_shoulders"], []);
 }

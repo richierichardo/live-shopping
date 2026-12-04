@@ -5,12 +5,14 @@ import { orthoToStage } from "./tryon-coords";
 import {
   captureArmLengthBind,
   createArmSolverMemory,
+  filterLayerResiduals,
   residualsFromScreenJoints,
   solveArmChain,
   type ArmLengthBind,
   type ArmSideChain,
   type ArmSolveResult,
 } from "./arm-solver";
+import { rawLandmarkIsFresh } from "./tryon-debug";
 
 const POSITION_TOLERANCE = 1e-3;
 
@@ -167,7 +169,58 @@ describe("arm solver on a Three.js skeleton", () => {
     expect(direction(elbowWorld, wristWorld).dot(expected)).toBeGreaterThan(0.999);
   });
 
-  it("settles after tau and honors different frame steps", () => {
+  it("snaps when the live tau is null and does not keep moving on a repeated target", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const targets = reach(origin, built.bind.L, new THREE.Vector3(-1, 0, 0), new THREE.Vector3(-1, 0, 0));
+    const memory = createArmSolverMemory();
+    const once = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory,
+      elbowTarget: targets.elbow,
+      wristTarget: targets.wrist,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 0.016,
+      solveUpper: true,
+      solveForearm: true,
+      quaternionTau: null,
+    });
+    expect(direction(origin, once.elbow).angleTo(new THREE.Vector3(-1, 0, 0))).toBeLessThan(1e-3);
+    const again = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory,
+      elbowTarget: targets.elbow,
+      wristTarget: targets.wrist,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 0.016,
+      solveUpper: true,
+      solveForearm: true,
+      quaternionTau: null,
+    });
+    expect(again.wrist.distanceTo(once.wrist)).toBeLessThan(1e-6);
+    const held = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory,
+      elbowTarget: origin.clone(),
+      wristTarget: origin.clone(),
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 0.016,
+      solveUpper: true,
+      solveForearm: true,
+      quaternionTau: 0.04,
+      applyQuaternion: false,
+    });
+    expect(held.elbow.distanceTo(again.elbow)).toBeLessThan(1e-6);
+  });
+
+  it("settles after the baseline tau and honors different frame steps", () => {
     const run = (dt: number, frames: number) => {
       const built = rig();
       const chain = chainOf(built, "L");
@@ -223,5 +276,37 @@ describe("arm solver on a Three.js skeleton", () => {
     expect(Math.abs(movedResidual.errorPx - restResidual.errorPx)).toBeGreaterThan(1);
     expect(movedResidual.modelX).not.toBeCloseTo(restResidual.modelX, 1);
     expect(movedResidual.errorPct).toBeCloseTo((movedResidual.errorPx / 120) * 100, 5);
+  });
+});
+
+describe("filter and model gaps", () => {
+  it("measures a synthetic raw-to-filtered shift with the same residual function", () => {
+    const shoulderSpanPx = 100;
+    const shift = filterLayerResiduals([
+      { label: "leftElbow", rawX: 10, rawY: 40, filteredX: 16, filteredY: 40, held: false },
+    ], shoulderSpanPx);
+    const direct = residualsFromScreenJoints([
+      { label: "leftElbow", cameraX: 10, cameraY: 40, modelX: 16, modelY: 40 },
+    ], shoulderSpanPx);
+    expect(shift[0]?.errorPx).toBe(direct[0]?.errorPx);
+    expect(shift[0]?.errorPx).toBe(6);
+    expect(shift[0]?.errorPct).toBe(6);
+    expect(shift[0]?.held).toBe(false);
+
+    const modelGap = residualsFromScreenJoints([
+      { label: "leftElbow", cameraX: 16, cameraY: 40, modelX: 16, modelY: 52 },
+    ], shoulderSpanPx);
+    expect(modelGap[0]?.errorPx).toBe(12);
+    expect(modelGap[0]?.errorPct).toBe(12);
+  });
+
+  it("keeps a held joint marked instead of treating it as a fresh raw observation", () => {
+    const gap = filterLayerResiduals([
+      { label: "leftWrist", rawX: 20, rawY: 80, filteredX: 28, filteredY: 80, held: true },
+    ], 80);
+    expect(gap[0]?.held).toBe(true);
+    expect(gap[0]?.errorPx).toBe(8);
+    expect(rawLandmarkIsFresh(true)).toBe(false);
+    expect(rawLandmarkIsFresh(false)).toBe(true);
   });
 });

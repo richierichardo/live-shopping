@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Product } from "@/lib/catalog";
-import type { Garment3DRenderer, GarmentPose, PoseUpdateOptions, ScreenPoint, WorldPoint } from "@/lib/garment-3d";
+import { cloneGarmentPose, type Garment3DRenderer, type GarmentPose, type PoseUpdateOptions, type ScreenPoint, type WorldPoint } from "@/lib/garment-3d";
 import { resolveTryOnAsset, type TryOnResolved } from "@/lib/tryon-asset";
 import { confidenceToOpacity } from "@/lib/tryon-body";
 import {
@@ -14,13 +14,20 @@ import {
   IDENTITY_RATIOS,
 } from "@/lib/tryon-calibration";
 import {
+  acceptsFreshCalibration,
   createTrackMemory,
   dtAlpha,
+  emptyJointObservedAt,
   stepTracking,
   type HeldJoint,
   type TrackMemory,
   type TrackingState,
 } from "@/lib/tryon-track";
+import { createLandmarkFilter, resetLandmarkFilter, smoothAcceptedPose, type LandmarkFilter } from "@/lib/tryon-filter";
+import { filterLayerResiduals } from "@/lib/arm-solver";
+import { closePoseResources, MAIN_THREAD_INFERENCE_PATH, routeAfterWorkerAttempt } from "@/lib/tryon-pose-route";
+import { createPoseWorker } from "@/lib/tryon-pose-worker";
+import { claimDetect, createInferenceSchedule, finishDetect, type ScheduledFrame } from "@/lib/tryon-schedule";
 import {
   acceptsCalibrationSample,
   cameraLandmarksFromPose,
@@ -30,7 +37,10 @@ import {
   formatMs,
   isTryOnDebugQueryEnabled,
   jointConfidenceFromPose,
-  nextPoseAcceptedAt,
+  measureStageMs,
+  noteAcceptedObservation,
+  noteSourceFrame,
+  rawLandmarkIsFresh,
   snapshotFromMeter,
   type TryOnDebugSnapshot,
   type TryOnDelegate,
@@ -113,6 +123,7 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
   const garmentRendererRef = useRef<GarmentRenderer | null>(null);
   const smoothedPoseRef = useRef<GarmentPose | null>(null);
+  const rawPoseRef = useRef<GarmentPose | null>(null);
   const smoothedHeadRef = useRef<HeadPoints | null>(null);
   const frameRef = useRef<number | null>(null);
   const lastTimeRef = useRef(0);
@@ -121,6 +132,16 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
   const poseConfidenceRef = useRef(0);
   const dragRef = useRef<{ x: number; y: number } | null>(null);
   const debugMeterRef = useRef(createTryOnDebugMeter());
+  const scheduleRef = useRef(createInferenceSchedule());
+  const deferredRef = useRef<ScheduledFrame | null>(null);
+  const appliedFrameIdRef = useRef(0);
+  const awaitingAcceptRef = useRef(false);
+  const personMaskRef = useRef<HTMLCanvasElement | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const workerAliveRef = useRef(false);
+  const workerBusyRef = useRef(false);
+  const inFlightRef = useRef<ScheduledFrame | null>(null);
+  const onWorkerMessageRef = useRef<(event: MessageEvent) => void>(() => {});
   const lastDebugUiAtRef = useRef(0);
   const calibratorRef = useRef(createProportionCalibrator());
   const trackMemoryRef = useRef<TrackMemory>(createTrackMemory());
@@ -128,6 +149,7 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
   const heldJointsRef = useRef<HeldJoint[]>([]);
   const ratiosRef = useRef<ProportionRatios>({ ...IDENTITY_RATIOS });
   const lastSmoothAtRef = useRef(0);
+  const landmarkFilterRef = useRef<LandmarkFilter>(createLandmarkFilter());
   const lastRenderAtRef = useRef(0);
   const pendingCalibrationRef = useRef<ProportionSample | null>(null);
   const showPoseOverlayRef = useRef(showPoseOverlay);
@@ -163,15 +185,31 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     frameRef.current = null;
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
+    scheduleRef.current.stop();
+    deferredRef.current = null;
+    awaitingAcceptRef.current = false;
+    appliedFrameIdRef.current = 0;
+    personMaskRef.current = null;
+    workerBusyRef.current = false;
+    inFlightRef.current = null;
+    workerAliveRef.current = false;
+    const worker = workerRef.current;
+    workerRef.current = null;
+    try { worker?.postMessage({ type: "stop" }); } catch { /* worker already stopped */ }
+    worker?.terminate();
     landmarkerRef.current?.close();
     landmarkerRef.current = null;
     smoothedPoseRef.current = null;
+    rawPoseRef.current = null;
     smoothedHeadRef.current = null;
     calibratorRef.current.reset();
     trackMemoryRef.current = createTrackMemory();
     trackingStateRef.current = "acquiring";
+    debugMeterRef.current.heldJoints = [];
+    debugMeterRef.current.jointObservedAt = emptyJointObservedAt();
     ratiosRef.current = { ...IDENTITY_RATIOS };
     lastSmoothAtRef.current = 0;
+    resetLandmarkFilter(landmarkFilterRef.current);
     if (videoRef.current) {
       videoRef.current.pause();
       videoRef.current.removeAttribute("src");
@@ -186,6 +224,12 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     if (garment) garment.style.removeProperty("opacity");
     garmentRendererRef.current?.setHideGarment(false);
     poseConfidenceRef.current = 0;
+    debugMeterRef.current.sourceFrame = null;
+    debugMeterRef.current.lastPoseAcceptedAt = null;
+    debugMeterRef.current.rawLandmarks = [];
+    debugMeterRef.current.torsoProjection = null;
+    debugMeterRef.current.filterResiduals = [];
+    lastTimeRef.current = -1;
     const renderer = garmentRendererRef.current;
     const bounds = stageRef.current?.getBoundingClientRect();
     if (renderer && bounds) renderer.inspect(bounds.width, bounds.height);
@@ -403,7 +447,7 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     }
   };
 
-  const drawComposite = (result: PoseResult, pose: GarmentPose | null, head: HeadPoints | null, width: number, height: number, video: HTMLVideoElement, confidence: number) => {
+  const drawComposite = (pose: GarmentPose | null, head: HeadPoints | null, width: number, height: number, video: HTMLVideoElement, confidence: number) => {
     const compositeStarted = performance.now();
     const overlay = overlayCanvasRef.current;
     const overCtx = overlay?.getContext("2d");
@@ -419,15 +463,16 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     applyLayerOpacity(layerOpacity);
 
     if (!pose || layerOpacity < 0.04) {
-      if (pose) paintCameraLandmarks(overCtx, pose, confidence);
+      if (pose) {
+        paintRawLandmarks(overCtx, rawPoseRef.current, heldJointsRef.current);
+        paintFilterGap(overCtx, rawPoseRef.current, pose);
+        paintCameraLandmarks(overCtx, pose, confidence);
+      }
       debugMeterRef.current.compositeMs.push(performance.now() - compositeStarted);
       return;
     }
 
-    const seg = result.segmentationMasks?.[0];
-    const scratch = maskScratchRef.current ?? document.createElement("canvas");
-    maskScratchRef.current = scratch;
-    const personMask = seg ? maskCanvas(seg, scratch) : null;
+    const personMask = personMaskRef.current;
 
     // Head and hands from the live video sit in front of the single 3D garment.
     const zone = zoneMaskRef.current ?? document.createElement("canvas");
@@ -444,16 +489,50 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     }
     overCtx.save();
     drawMirroredCover(overCtx, video, video.videoWidth, video.videoHeight, width, height);
-    if (personMask && seg) {
+    if (personMask) {
       overCtx.globalCompositeOperation = "destination-in";
-      drawMirroredCover(overCtx, personMask, seg.width, seg.height, width, height);
+      drawMirroredCover(overCtx, personMask, personMask.width, personMask.height, width, height);
     }
     overCtx.globalCompositeOperation = "destination-in";
     overCtx.drawImage(zone, 0, 0, width, height);
     overCtx.restore();
 
+    paintRawLandmarks(overCtx, rawPoseRef.current, heldJointsRef.current);
+    paintFilterGap(overCtx, rawPoseRef.current, pose);
     paintCameraLandmarks(overCtx, pose, confidence);
     debugMeterRef.current.compositeMs.push(performance.now() - compositeStarted);
+  };
+
+  const paintRawLandmarks = (overCtx: CanvasRenderingContext2D, pose: GarmentPose | null, heldJoints: HeldJoint[]) => {
+    if (!pose) return;
+    const held = new Set(heldJoints);
+    overCtx.lineWidth = 1.5;
+    overCtx.strokeStyle = "#7aa2ff";
+    overCtx.fillStyle = "#7aa2ff";
+    for (const key of pointKeys) {
+      const point = pose[key];
+      const isHeld = held.has(key);
+      overCtx.beginPath();
+      overCtx.arc(point.x, point.y, rawLandmarkIsFresh(isHeld) ? 3 : 6, 0, Math.PI * 2);
+      if (rawLandmarkIsFresh(isHeld)) overCtx.fill();
+      else overCtx.stroke();
+    }
+  };
+
+  const paintFilterGap = (
+    overCtx: CanvasRenderingContext2D,
+    raw: GarmentPose | null,
+    filtered: GarmentPose | null,
+  ) => {
+    if (!raw || !filtered) return;
+    overCtx.strokeStyle = "#c4b5fd";
+    overCtx.lineWidth = 1;
+    for (const key of pointKeys) {
+      overCtx.beginPath();
+      overCtx.moveTo(raw[key].x, raw[key].y);
+      overCtx.lineTo(filtered[key].x, filtered[key].y);
+      overCtx.stroke();
+    }
   };
 
   const paintCameraLandmarks = (overCtx: CanvasRenderingContext2D, pose: GarmentPose, confidence: number) => {
@@ -488,136 +567,38 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     overCtx.fillText(`conf ${(confidence * 100).toFixed(0)}%`, 10, 18);
   };
 
-  const renderFrame = () => {
-    const video = videoRef.current;
-    const landmarker = landmarkerRef.current;
-    const renderer = garmentRendererRef.current;
-    const stage = stageRef.current;
-    if (!video || !landmarker || !renderer || !stage || video.readyState < 2) {
-      frameRef.current = requestAnimationFrame(renderFrame);
+  const retainPersonMask = (result: PoseResult) => {
+    const seg = result.segmentationMasks?.[0];
+    if (!seg) {
+      personMaskRef.current = null;
+      closePoseResources(result.segmentationMasks ?? []);
       return;
     }
-    const bounds = stage.getBoundingClientRect();
-    const now = performance.now();
-    const meter = debugMeterRef.current;
-    if (video.currentTime !== lastTimeRef.current) {
-      lastTimeRef.current = video.currentTime;
-      const inferenceStarted = performance.now();
-      const result = landmarker.detectForVideo(video, now);
-      meter.inferenceMs.push(performance.now() - inferenceStarted);
-      meter.inferenceFps.mark(now);
-      const landmarks = result.landmarks?.[0];
-      const world = result.worldLandmarks?.[0] ?? landmarks;
-      let rawPose: GarmentPose | null = null;
-      let head: HeadPoints | null = null;
-      let calibrationSample: ProportionSample | null = null;
-      if (landmarks && world && landmarks.length > 24 && world.length > 24) {
-        const mapped = mapPose(landmarks, world, bounds.width, bounds.height, video);
-        rawPose = mapped.pose;
-        head = mapped.head;
-        const shoulderVis = Math.min(rawPose.leftShoulder.visibility ?? 0, rawPose.rightShoulder.visibility ?? 0);
-        const shoulderPx = Math.hypot(rawPose.rightShoulder.x - rawPose.leftShoulder.x, rawPose.rightShoulder.y - rawPose.leftShoulder.y);
-        const torsoPx = Math.hypot(
-          (rawPose.leftShoulder.x + rawPose.rightShoulder.x) * 0.5 - (rawPose.leftHip.x + rawPose.rightHip.x) * 0.5,
-          (rawPose.leftShoulder.y + rawPose.rightShoulder.y) * 0.5 - (rawPose.leftHip.y + rawPose.rightHip.y) * 0.5,
-        );
-        if (
-          shoulderVis >= CALIBRATION_SHOULDER_VIS
-          && rawPose.leftShoulder.x < rawPose.rightShoulder.x
-          && (rawPose.leftHip.visibility ?? 0) >= 0.35
-          && (rawPose.rightHip.visibility ?? 0) >= 0.35
-        ) {
-          calibrationSample = {
-            at: now,
-            shoulderPx,
-            torsoPx,
-            torsoWorld: worldLength(rawPose.world.leftShoulder, rawPose.world.leftHip),
-            upperWorldL: worldLength(rawPose.world.leftShoulder, rawPose.world.leftElbow),
-            upperWorldR: worldLength(rawPose.world.rightShoulder, rawPose.world.rightElbow),
-            forearmWorldL: worldLength(rawPose.world.leftElbow, rawPose.world.leftWrist),
-            forearmWorldR: worldLength(rawPose.world.rightElbow, rawPose.world.rightWrist),
-            hipWidthPx: Math.abs(rawPose.rightHip.x - rawPose.leftHip.x),
-          };
-        }
-      }
-      const tracked = stepTracking(trackMemoryRef.current, now, rawPose, ratiosRef.current.ready);
-      pendingCalibrationRef.current = calibrationSample && tracked.reasons.length === 0 && tracked.state !== "lost"
-        ? calibrationSample
-        : null;
-      const modelAnchors = renderer.getDebugFrame().modelAnchors;
-      const ratios = modelAnchors
-        ? calibratorRef.current.current(modelAnchors, now)
-        : { ...IDENTITY_RATIOS };
-      ratiosRef.current = ratios;
-      trackMemoryRef.current = tracked.memory;
-      trackingStateRef.current = tracked.state;
-      heldJointsRef.current = tracked.heldJoints;
-      const pose = tracked.state === "lost" ? smoothedPoseRef.current : tracked.pose;
-      const dtSeconds = lastSmoothAtRef.current > 0 ? (now - lastSmoothAtRef.current) / 1000 : 1 / 30;
-      lastSmoothAtRef.current = now;
-      const smooth = dtAlpha(dtSeconds, 0.08);
-      const confidence = pose
-        ? Math.min(
-          pose.leftShoulder.visibility ?? 0,
-          pose.rightShoulder.visibility ?? 0,
-          Math.max(pose.leftHip.visibility ?? 0, pose.rightHip.visibility ?? 0),
-        )
-        : 0;
-      const previous = smoothedPoseRef.current;
-      const previousHead = smoothedHeadRef.current;
-      if (pose && previous && tracked.state !== "lost") {
-        for (const key of pointKeys) {
-          const currentPoint = pose[key];
-          const oldPoint = previous[key];
-          const jointVis = currentPoint.visibility ?? 1;
-          const alpha = smooth * Math.max(0.35, Math.min(1, jointVis));
-          currentPoint.x = oldPoint.x + (currentPoint.x - oldPoint.x) * alpha;
-          currentPoint.y = oldPoint.y + (currentPoint.y - oldPoint.y) * alpha;
-          currentPoint.visibility = jointVis;
-          const currentWorld = pose.world[key];
-          const oldWorld = previous.world[key];
-          currentWorld.x = oldWorld.x + (currentWorld.x - oldWorld.x) * alpha;
-          currentWorld.y = oldWorld.y + (currentWorld.y - oldWorld.y) * alpha;
-          currentWorld.z = oldWorld.z + (currentWorld.z - oldWorld.z) * alpha;
-        }
-      }
-      if (head && previousHead && tracked.state !== "lost") {
-        for (const key of Object.keys(head) as (keyof HeadPoints)[]) {
-          const jointVis = head[key].visibility ?? 1;
-          const alpha = smooth * Math.max(0.35, Math.min(1, jointVis));
-          head[key].x = previousHead[key].x + (head[key].x - previousHead[key].x) * alpha;
-          head[key].y = previousHead[key].y + (head[key].y - previousHead[key].y) * alpha;
-        }
-      }
-      const confidenceAlpha = dtAlpha(dtSeconds, 0.12);
-      poseConfidenceRef.current = pose && tracked.state !== "lost"
-        ? poseConfidenceRef.current + (confidence - poseConfidenceRef.current) * confidenceAlpha
-        : poseConfidenceRef.current * (1 - confidenceAlpha * 0.5);
-      if (tracked.state !== "lost") {
-        smoothedPoseRef.current = pose;
-        smoothedHeadRef.current = head ?? smoothedHeadRef.current;
-      }
-      meter.joints = jointConfidenceFromPose(pose);
-      meter.cameraLandmarks = cameraLandmarksFromPose(pose);
-      meter.trackingState = tracked.state;
-      meter.trackingReasons = tracked.reasons;
-      meter.shoulderRatio = ratios.shoulder;
-      meter.torsoRatio = ratios.torso;
-      meter.upperArmRatio = (ratios.upperL + ratios.upperR) * 0.5;
-      if (tracked.state === "lost") meter.hideReason = "tracking_lost";
-      setPoseLost(tracked.state === "lost" || tracked.reasons.includes("no_shoulders"));
-      const holdingShirt = Boolean(smoothedPoseRef.current) && (tracked.state === "lost" || confidence < 0.18);
-      drawComposite(result, smoothedPoseRef.current, smoothedHeadRef.current, bounds.width, bounds.height, video, holdingShirt ? 1 : poseConfidenceRef.current);
-      result.segmentationMasks?.forEach((mask) => mask.close?.());
-      const sample = fpsCountRef.current;
-      sample.frames += 1;
-      if (now - sample.start > 900) {
-        const nextFps = Math.round((sample.frames * 1000) / (now - sample.start));
-        lastFpsRef.current = nextFps;
-        setFps(nextFps);
-        fpsCountRef.current = { frames: 0, start: now };
-      }
+    const held = document.createElement("canvas");
+    const source = maskCanvas(seg, held);
+    if (source && source !== held) {
+      held.width = seg.width;
+      held.height = seg.height;
+      held.getContext("2d")?.drawImage(source, 0, 0);
     }
+    personMaskRef.current = held.width > 0 ? held : null;
+    closePoseResources(result.segmentationMasks ?? []);
+  };
+
+  const paintAppliedFrame = (bounds: DOMRect, now: number) => {
+    const video = videoRef.current;
+    const renderer = garmentRendererRef.current;
+    const meter = debugMeterRef.current;
+    if (!video || !renderer) return;
+    const holdingShirt = Boolean(smoothedPoseRef.current) && (trackingStateRef.current === "lost" || poseConfidenceRef.current < 0.18);
+    drawComposite(
+      smoothedPoseRef.current,
+      smoothedHeadRef.current,
+      bounds.width,
+      bounds.height,
+      video,
+      holdingShirt ? 1 : poseConfidenceRef.current,
+    );
     const ratios = ratiosRef.current;
     const renderDt = lastRenderAtRef.current > 0 ? Math.min(0.1, (now - lastRenderAtRef.current) / 1000) : 1 / 30;
     lastRenderAtRef.current = now;
@@ -638,14 +619,23 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     });
     const debugFrame = renderer.getDebugFrame();
     meter.renderMs.push(debugFrame.lastRenderMs);
+    if (debugFrame.solverRan) meter.solverMs.push(debugFrame.lastSolverMs);
     meter.renderFps.mark(now);
+    meter.appliedFrameId = appliedFrameIdRef.current;
     meter.hideReason = debugFrame.hideReason === "none" && !smoothedPoseRef.current
       ? "tracking_lost"
       : debugFrame.hideReason;
     const ageReason = meter.hideReason === "none" && meter.trackingReasons.includes("torso_held")
       ? "pose_held"
       : meter.hideReason;
-    meter.lastPoseAcceptedAt = nextPoseAcceptedAt(meter.lastPoseAcceptedAt, now, ageReason);
+    if (awaitingAcceptRef.current) {
+      awaitingAcceptRef.current = false;
+      meter.lastPoseAcceptedAt = noteAcceptedObservation(
+        meter.lastPoseAcceptedAt,
+        performance.now(),
+        ageReason === "none",
+      );
+    }
     if (acceptsCalibrationSample(meter.hideReason) && pendingCalibrationRef.current) {
       calibratorRef.current.push(pendingCalibrationRef.current);
     }
@@ -665,9 +655,318 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
       forearmR: { ...debugFrame.segmentLengths.forearmR },
     };
     meter.cameraProjection = debugFrame.cameraProjection;
+    meter.torsoProjection = debugFrame.torsoProjection;
     meter.videoSource = videoSourceRef.current;
     paintModelSkeletonOverlay(bounds.width, bounds.height);
     publishDebugSnapshot(now);
+    const sample = fpsCountRef.current;
+    sample.frames += 1;
+    if (now - sample.start > 900) {
+      const nextFps = Math.round((sample.frames * 1000) / (now - sample.start));
+      lastFpsRef.current = nextFps;
+      setFps(nextFps);
+      fpsCountRef.current = { frames: 0, start: now };
+    }
+  };
+
+  const noticeLaterFrame = (video: HTMLVideoElement, detectedMediaTime: number): ScheduledFrame | null => {
+    if (video.currentTime === detectedMediaTime || video.currentTime === lastTimeRef.current) return null;
+    const seenAt = performance.now();
+    const source = noteSourceFrame(debugMeterRef.current.sourceFrame, video.currentTime, seenAt);
+    debugMeterRef.current.sourceFrame = source;
+    lastTimeRef.current = video.currentTime;
+    return { frameId: source.frameId, mediaTimeSec: video.currentTime };
+  };
+
+  const absorbDetection = (result: PoseResult, bounds: DOMRect, now: number, video: HTMLVideoElement) => {
+    const meter = debugMeterRef.current;
+    const renderer = garmentRendererRef.current;
+    const landmarks = result.landmarks?.[0];
+    const world = result.worldLandmarks?.[0] ?? landmarks;
+    let rawPose: GarmentPose | null = null;
+    let head: HeadPoints | null = null;
+    let calibrationSample: ProportionSample | null = null;
+    if (landmarks && world && landmarks.length > 24 && world.length > 24) {
+      const mapped = mapPose(landmarks, world, bounds.width, bounds.height, video);
+      rawPose = mapped.pose;
+      head = mapped.head;
+      const shoulderVis = Math.min(rawPose.leftShoulder.visibility ?? 0, rawPose.rightShoulder.visibility ?? 0);
+      const shoulderPx = Math.hypot(rawPose.rightShoulder.x - rawPose.leftShoulder.x, rawPose.rightShoulder.y - rawPose.leftShoulder.y);
+      const torsoPx = Math.hypot(
+        (rawPose.leftShoulder.x + rawPose.rightShoulder.x) * 0.5 - (rawPose.leftHip.x + rawPose.rightHip.x) * 0.5,
+        (rawPose.leftShoulder.y + rawPose.rightShoulder.y) * 0.5 - (rawPose.leftHip.y + rawPose.rightHip.y) * 0.5,
+      );
+      if (
+        shoulderVis >= CALIBRATION_SHOULDER_VIS
+        && rawPose.leftShoulder.x < rawPose.rightShoulder.x
+        && (rawPose.leftHip.visibility ?? 0) >= 0.35
+        && (rawPose.rightHip.visibility ?? 0) >= 0.35
+      ) {
+        calibrationSample = {
+          at: now,
+          shoulderPx,
+          torsoPx,
+          torsoWorld: worldLength(rawPose.world.leftShoulder, rawPose.world.leftHip),
+          upperWorldL: worldLength(rawPose.world.leftShoulder, rawPose.world.leftElbow),
+          upperWorldR: worldLength(rawPose.world.rightShoulder, rawPose.world.rightElbow),
+          forearmWorldL: worldLength(rawPose.world.leftElbow, rawPose.world.leftWrist),
+          forearmWorldR: worldLength(rawPose.world.rightElbow, rawPose.world.rightWrist),
+          hipWidthPx: Math.abs(rawPose.rightHip.x - rawPose.leftHip.x),
+        };
+      }
+    }
+    const trackingStarted = performance.now();
+    rawPoseRef.current = rawPose ? cloneGarmentPose(rawPose) : null;
+    const tracked = stepTracking(trackMemoryRef.current, now, rawPose, ratiosRef.current.ready);
+    pendingCalibrationRef.current = calibrationSample && acceptsFreshCalibration(tracked.state, tracked.reasons)
+      ? calibrationSample
+      : null;
+    const modelAnchors = renderer?.getDebugFrame().modelAnchors;
+    const ratios = modelAnchors
+      ? calibratorRef.current.current(modelAnchors, now)
+      : { ...IDENTITY_RATIOS };
+    ratiosRef.current = ratios;
+    trackMemoryRef.current = tracked.memory;
+    trackingStateRef.current = tracked.state;
+    heldJointsRef.current = tracked.heldJoints;
+    const pose = tracked.state === "lost" ? smoothedPoseRef.current : tracked.pose;
+    const dtSeconds = lastSmoothAtRef.current > 0 ? (now - lastSmoothAtRef.current) / 1000 : 1 / 30;
+    lastSmoothAtRef.current = now;
+    const confidence = pose
+      ? Math.min(
+        pose.leftShoulder.visibility ?? 0,
+        pose.rightShoulder.visibility ?? 0,
+        Math.max(pose.leftHip.visibility ?? 0, pose.rightHip.visibility ?? 0),
+      )
+      : 0;
+    if (pose && tracked.state !== "lost") {
+      smoothAcceptedPose(landmarkFilterRef.current, pose, head, now / 1000, tracked.heldJoints);
+    }
+    meter.trackingMs.push(measureStageMs(trackingStarted, performance.now()));
+    const confidenceAlpha = dtAlpha(dtSeconds, 0.12);
+    poseConfidenceRef.current = pose && tracked.state !== "lost"
+      ? poseConfidenceRef.current + (confidence - poseConfidenceRef.current) * confidenceAlpha
+      : poseConfidenceRef.current * (1 - confidenceAlpha * 0.5);
+    if (tracked.state !== "lost") {
+      smoothedPoseRef.current = pose;
+      smoothedHeadRef.current = head ?? smoothedHeadRef.current;
+    }
+    meter.joints = jointConfidenceFromPose(pose);
+    meter.cameraLandmarks = cameraLandmarksFromPose(pose);
+    const rawSnapshot = rawPoseRef.current;
+    meter.rawLandmarks = rawSnapshot
+      ? pointKeys.map((key) => ({ x: rawSnapshot[key].x, y: rawSnapshot[key].y, label: key, kind: "raw" as const }))
+      : [];
+    meter.filterResiduals = rawSnapshot && pose && tracked.state !== "lost"
+      ? filterLayerResiduals(
+        pointKeys.map((key) => ({
+          label: key,
+          rawX: rawSnapshot[key].x,
+          rawY: rawSnapshot[key].y,
+          filteredX: pose[key].x,
+          filteredY: pose[key].y,
+          held: tracked.heldJoints.includes(key),
+        })),
+        Math.hypot(pose.rightShoulder.x - pose.leftShoulder.x, pose.rightShoulder.y - pose.leftShoulder.y),
+      )
+      : [];
+    meter.trackingState = tracked.state;
+    meter.trackingReasons = tracked.reasons;
+    meter.heldJoints = tracked.heldJoints.slice();
+    meter.jointObservedAt = { ...tracked.jointObservedAt };
+    meter.shoulderRatio = ratios.shoulder;
+    meter.torsoRatio = ratios.torso;
+    meter.upperArmRatio = (ratios.upperL + ratios.upperR) * 0.5;
+    if (tracked.state === "lost") meter.hideReason = "tracking_lost";
+    setPoseLost(tracked.state === "lost" || tracked.reasons.includes("no_shoulders"));
+  };
+
+  const acceptDetection = (frame: ScheduledFrame, sessionId: number, result: PoseResult | null, noticedAfter: ScheduledFrame | null) => {
+    if (inFlightRef.current?.frameId === frame.frameId) inFlightRef.current = null;
+    const outcome = finishDetect(scheduleRef.current, { sessionId, frameId: frame.frameId }, noticedAfter);
+    if (outcome.deferred) deferredRef.current = outcome.deferred;
+    const video = videoRef.current;
+    const stage = stageRef.current;
+    if (!outcome.apply || !result || !video || !stage) {
+      closePoseResources(result?.segmentationMasks ?? []);
+      return;
+    }
+    absorbDetection(result, stage.getBoundingClientRect(), performance.now(), video);
+    retainPersonMask(result);
+    appliedFrameIdRef.current = frame.frameId;
+    awaitingAcceptRef.current = true;
+  };
+
+  const runBlockingDetect = (frame: ScheduledFrame, callbackStarted: number) => {
+    const video = videoRef.current;
+    const landmarker = landmarkerRef.current;
+    const sessionId = scheduleRef.current.sessionId();
+    if (!video || !landmarker) {
+      acceptDetection(frame, sessionId, null, null);
+      return;
+    }
+    const inferenceStarted = performance.now();
+    const meter = debugMeterRef.current;
+    meter.handoffMs.push(measureStageMs(callbackStarted, inferenceStarted));
+    let result: PoseResult | null = null;
+    try {
+      result = landmarker.detectForVideo(video, inferenceStarted);
+      meter.inferenceMs.push(measureStageMs(inferenceStarted, performance.now()));
+      meter.inferenceFps.mark(inferenceStarted);
+    } catch {
+      result = null;
+    }
+    acceptDetection(frame, sessionId, result, noticeLaterFrame(video, frame.mediaTimeSec));
+  };
+
+  const useMainThread = async (reason: string) => {
+    workerAliveRef.current = false;
+    workerBusyRef.current = false;
+    const worker = workerRef.current;
+    workerRef.current = null;
+    try { worker?.postMessage({ type: "stop" }); } catch { /* already stopped */ }
+    worker?.terminate();
+    const meter = debugMeterRef.current;
+    meter.inferencePath = MAIN_THREAD_INFERENCE_PATH;
+    meter.inferenceFallbackReason = reason;
+    try {
+      meter.delegate = await ensureLandmarker();
+    } catch {
+      meter.delegate = "unknown";
+    }
+  };
+
+  const runWorkerDetect = async (frame: ScheduledFrame, callbackStarted: number) => {
+    const worker = workerRef.current;
+    const video = videoRef.current;
+    const sessionId = scheduleRef.current.sessionId();
+    if (!worker || !video || !workerAliveRef.current) {
+      await useMainThread(debugMeterRef.current.inferenceFallbackReason ?? "worker unavailable");
+      runBlockingDetect(frame, callbackStarted);
+      return;
+    }
+    workerBusyRef.current = true;
+    const bitmapStarted = performance.now();
+    debugMeterRef.current.handoffMs.push(measureStageMs(callbackStarted, bitmapStarted));
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await createImageBitmap(video);
+    } catch (error) {
+      workerBusyRef.current = false;
+      await useMainThread(error instanceof Error ? error.message : "createImageBitmap failed");
+      runBlockingDetect(frame, callbackStarted);
+      return;
+    }
+    debugMeterRef.current.bitmapMs.push(measureStageMs(bitmapStarted, performance.now()));
+    if (sessionId !== scheduleRef.current.sessionId() || workerRef.current !== worker) {
+      closePoseResources([bitmap]);
+      workerBusyRef.current = false;
+      if (inFlightRef.current?.frameId === frame.frameId) inFlightRef.current = null;
+      return;
+    }
+    try {
+      worker.postMessage(
+        { type: "detect", bitmap, sessionId, frameId: frame.frameId, mediaTimeSec: frame.mediaTimeSec },
+        [bitmap],
+      );
+    } catch (error) {
+      closePoseResources([bitmap]);
+      workerBusyRef.current = false;
+      await useMainThread(error instanceof Error ? error.message : "worker post failed");
+      runBlockingDetect(frame, callbackStarted);
+      return;
+    }
+    closePoseResources([bitmap]);
+  };
+
+  const maskFromTransfer = (mask: { width: number; height: number; values: ArrayBuffer }): SegmentationMask => {
+    const values = new Float32Array(mask.values);
+    return {
+      width: mask.width,
+      height: mask.height,
+      getAsFloat32Array: () => values,
+      close: () => undefined,
+    };
+  };
+
+  onWorkerMessageRef.current = (event: MessageEvent) => {
+    const data = event.data as {
+      type?: string;
+      reason?: string;
+      sessionId?: number;
+      frameId?: number;
+      mediaTimeSec?: number;
+      detectMs?: number;
+      landmarks?: Landmark[];
+      worldLandmarks?: Landmark[];
+      mask?: { width: number; height: number; values: ArrayBuffer } | null;
+    };
+    if (data.type === "mask-failed" || data.type === "detect-failed") {
+      workerBusyRef.current = false;
+      const frame = { frameId: data.frameId ?? 0, mediaTimeSec: data.mediaTimeSec ?? 0 };
+      void useMainThread(data.reason ?? "worker detect failed").then(() => {
+        if (data.sessionId === scheduleRef.current.sessionId()) runBlockingDetect(frame, performance.now());
+      });
+      return;
+    }
+    if (data.type !== "result" || data.sessionId === undefined || data.frameId === undefined) return;
+    workerBusyRef.current = false;
+    const meter = debugMeterRef.current;
+    if (typeof data.detectMs === "number") {
+      meter.inferenceMs.push(data.detectMs);
+      meter.inferenceFps.mark(performance.now());
+    }
+    const mask = data.mask ? maskFromTransfer(data.mask) : undefined;
+    const result: PoseResult = {
+      landmarks: data.landmarks ? [data.landmarks] : undefined,
+      worldLandmarks: data.worldLandmarks ? [data.worldLandmarks] : undefined,
+      segmentationMasks: mask ? [mask] : undefined,
+    };
+    const video = videoRef.current;
+    const noticed = video ? noticeLaterFrame(video, data.mediaTimeSec ?? 0) : null;
+    acceptDetection(
+      { frameId: data.frameId, mediaTimeSec: data.mediaTimeSec ?? 0 },
+      data.sessionId,
+      result,
+      noticed,
+    );
+  };
+
+  const renderFrame = () => {
+    const video = videoRef.current;
+    const renderer = garmentRendererRef.current;
+    const stage = stageRef.current;
+    if (!video || !renderer || !stage || video.readyState < 2) {
+      frameRef.current = requestAnimationFrame(renderFrame);
+      return;
+    }
+    const callbackStarted = performance.now();
+    const bounds = stage.getBoundingClientRect();
+    paintAppliedFrame(bounds, callbackStarted);
+    if (landmarkerRef.current || workerAliveRef.current) {
+      const meter = debugMeterRef.current;
+      let incoming: ScheduledFrame | null = null;
+      if (video.currentTime !== lastTimeRef.current) {
+        const seenAt = performance.now();
+        meter.sourceFrame = noteSourceFrame(meter.sourceFrame, video.currentTime, seenAt);
+        lastTimeRef.current = video.currentTime;
+        incoming = { frameId: meter.sourceFrame.frameId, mediaTimeSec: video.currentTime };
+      }
+      if (workerBusyRef.current) {
+        if (incoming) {
+          const submitted = scheduleRef.current.submit(incoming);
+          if (submitted.status === "started") deferredRef.current = incoming;
+        }
+      } else {
+        const claim = claimDetect(scheduleRef.current, incoming, deferredRef.current);
+        deferredRef.current = null;
+        if (claim.run) {
+          inFlightRef.current = claim.run;
+          if (workerAliveRef.current && workerRef.current) void runWorkerDetect(claim.run, callbackStarted);
+          else runBlockingDetect(claim.run, callbackStarted);
+        }
+      }
+    }
     frameRef.current = requestAnimationFrame(renderFrame);
   };
 
@@ -715,6 +1014,53 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     await video.play();
   };
 
+  const openPoseWorker = () => new Promise<{
+    started: boolean;
+    worker: Worker | null;
+    delegate: "GPU" | "CPU" | null;
+    reason: string | null;
+  }>((resolve) => {
+    let worker: Worker;
+    try {
+      worker = createPoseWorker();
+    } catch (error) {
+      resolve({
+        started: false,
+        worker: null,
+        delegate: null,
+        reason: error instanceof Error ? error.message : "worker failed to start",
+      });
+      return;
+    }
+    let settled = false;
+    const finish = (value: { started: boolean; worker: Worker | null; delegate: "GPU" | "CPU" | null; reason: string | null }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = window.setTimeout(() => {
+      worker.terminate();
+      finish({ started: false, worker: null, delegate: null, reason: "worker init timed out" });
+    }, 8000);
+    worker.onerror = () => {
+      worker.terminate();
+      finish({ started: false, worker: null, delegate: null, reason: "worker failed to start" });
+    };
+    worker.onmessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; delegate?: string; reason?: string | null };
+      if (data.type === "ready" && (data.delegate === "GPU" || data.delegate === "CPU")) {
+        finish({ started: true, worker, delegate: data.delegate, reason: data.reason ?? null });
+        return;
+      }
+      if (data.type === "failed") {
+        worker.terminate();
+        finish({ started: false, worker: null, delegate: null, reason: data.reason ?? "worker failed to start" });
+      }
+    };
+    worker.postMessage({ type: "init", wasmUrl: WASM_URL, modelUrl: MODEL_URL });
+  });
+
   const beginTrackingSession = async (source: TryOnVideoSource) => {
     setStatus("starting");
     setStatusText(source === "live"
@@ -722,9 +1068,40 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
       : `Loading fixture (${source}) and pose tracking…`);
     try {
       await bindVideoElement(source);
-      const delegate = await ensureLandmarker();
+      scheduleRef.current.stop();
+      deferredRef.current = null;
+      awaitingAcceptRef.current = false;
+      appliedFrameIdRef.current = 0;
+      personMaskRef.current = null;
+      workerBusyRef.current = false;
+      inFlightRef.current = null;
+      workerAliveRef.current = false;
+      const previousWorker = workerRef.current;
+      workerRef.current = null;
+      try { previousWorker?.postMessage({ type: "stop" }); } catch { /* already stopped */ }
+      previousWorker?.terminate();
+      const attempt = await openPoseWorker();
+      const route = routeAfterWorkerAttempt(attempt);
       const meter = createTryOnDebugMeter();
-      meter.delegate = delegate;
+      if (route.workerAlive && attempt.worker && route.delegate) {
+        workerRef.current = attempt.worker;
+        workerAliveRef.current = true;
+        attempt.worker.onmessage = (event) => onWorkerMessageRef.current(event);
+        attempt.worker.onerror = () => {
+          const frame = inFlightRef.current;
+          void useMainThread("worker failed to start").then(() => {
+            if (frame && inFlightRef.current?.frameId === frame.frameId) runBlockingDetect(frame, performance.now());
+          });
+        };
+        meter.inferencePath = route.path;
+        meter.inferenceFallbackReason = route.reason;
+        meter.delegate = route.delegate;
+      } else {
+        const delegate = await ensureLandmarker();
+        meter.inferencePath = MAIN_THREAD_INFERENCE_PATH;
+        meter.inferenceFallbackReason = route.reason;
+        meter.delegate = delegate;
+      }
       meter.skeletonOnly = skeletonOnlyRef.current;
       meter.videoSource = source;
       const assetInfo = garmentRendererRef.current?.getAssetInfo();
@@ -737,8 +1114,11 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
       setVideoSource(source);
       videoSourceRef.current = source;
       smoothedPoseRef.current = null;
+      rawPoseRef.current = null;
+      smoothedHeadRef.current = null;
       lastTimeRef.current = -1;
       lastSmoothAtRef.current = 0;
+      resetLandmarkFilter(landmarkFilterRef.current);
       calibratorRef.current.reset();
       trackMemoryRef.current = createTrackMemory();
       trackingStateRef.current = "acquiring";
@@ -778,15 +1158,32 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
       return;
     }
     try {
+      scheduleRef.current.stop();
+      deferredRef.current = null;
+      awaitingAcceptRef.current = false;
+      appliedFrameIdRef.current = 0;
+      inFlightRef.current = null;
+      personMaskRef.current = null;
       await bindVideoElement(source);
       setVideoSource(source);
       videoSourceRef.current = source;
       debugMeterRef.current.videoSource = source;
+      debugMeterRef.current.sourceFrame = null;
+      debugMeterRef.current.lastPoseAcceptedAt = null;
+      debugMeterRef.current.appliedFrameId = 0;
+      debugMeterRef.current.torsoProjection = null;
+      debugMeterRef.current.rawLandmarks = [];
+      debugMeterRef.current.filterResiduals = [];
       smoothedPoseRef.current = null;
+      rawPoseRef.current = null;
+      smoothedHeadRef.current = null;
       lastTimeRef.current = -1;
       lastSmoothAtRef.current = 0;
+      resetLandmarkFilter(landmarkFilterRef.current);
       trackMemoryRef.current = createTrackMemory();
       trackingStateRef.current = "acquiring";
+      debugMeterRef.current.heldJoints = [];
+      debugMeterRef.current.jointObservedAt = emptyJointObservedAt();
       setStatusText(source === "live"
         ? "Pose tracking active · video and processing stay on this device."
         : `Fixture replay (${source}) · MediaPipe stays on this device.`);
@@ -828,17 +1225,28 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
           {status === "active" ? <div className="camera-stage-bottom"><span>Move into frame · shoulders visible</span><span>{fps} FPS · inf {debugSnapshot.inferenceFps || "–"} / rnd {debugSnapshot.renderFps || "–"}</span></div> : status === "intro" && <div className="camera-stage-bottom"><span>DRAG TO ROTATE · CAMERA OFF</span><span>LOCAL 3D MESH</span></div>}
           {status === "active" && (
             <div className="landmark-legend">
+              <span className="landmark-swatch raw" />
+              <span>Mentah</span>
               <span className="landmark-swatch" />
-              <span>Landmark kamera</span>
+              <span>Filtered</span>
               <span className="landmark-swatch skeleton" />
-              <span>Kerangka</span>
+              <span>Model</span>
+              <span className="landmark-swatch filter-gap" />
+              <span>Mentah–filtered</span>
               <span className="landmark-swatch error" />
-              <span>Selisih</span>
+              <span>Filtered–model</span>
               <span className="landmark-held-key">lingkaran kosong = ditahan</span>
             </div>
           )}
           {status === "active" && (
             <aside className="landmark-status" aria-live="polite">
+              {debugSnapshot.torsoProjection && debugSnapshot.torsoProjection.status !== "supported" && (
+                <p role="status">{debugSnapshot.torsoProjection.status === "outside_supported_yaw"
+                  ? "Belokan di luar dukungan ±0,70 rad · kembali menghadap kamera"
+                  : debugSnapshot.torsoProjection.status === "outside_supported_roll"
+                    ? "Kemiringan di luar dukungan ±0,40 rad · tegakkan bahu"
+                  : "Arah bahu tidak valid · perlihatkan kedua bahu"}</p>
+              )}
               <p>
                 <strong>{debugSnapshot.trackingState}</strong>
                 {" · "}
@@ -848,7 +1256,15 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
                     ? debugSnapshot.trackingReasons.join(", ")
                     : "fresh"}
                 {" · "}
-                age {debugSnapshot.poseAgeMs < 0 ? "—" : formatMs(debugSnapshot.poseAgeMs)}
+                age src {debugSnapshot.sourceAgeMs < 0 ? "—" : formatMs(debugSnapshot.sourceAgeMs)}
+                {" · obs "}
+                {debugSnapshot.poseAgeMs < 0 ? "—" : formatMs(debugSnapshot.poseAgeMs)}
+                {" · held "}
+                {debugSnapshot.heldJointAges.length === 0
+                  ? "—"
+                  : debugSnapshot.heldJointAges.map((item) => `${item.label} ${formatMs(item.ageMs)}`).join(", ")}
+                {" · pose "}
+                {debugSnapshot.appliedFrameId || "—"}
               </p>
               <p>
                 S {formatConf(debugSnapshot.joints.leftShoulder)}/{formatConf(debugSnapshot.joints.rightShoulder)}
@@ -862,9 +1278,14 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
                 {" · "}FL {formatSegment(debugSnapshot.segmentLengths.forearmL)}
                 {" · "}FR {formatSegment(debugSnapshot.segmentLengths.forearmR)}
               </p>
+              {debugSnapshot.filterResiduals.length > 0 && (
+                <p>
+                  raw–filtered {debugSnapshot.filterResiduals.map((item) => `${item.label} ${item.errorPx.toFixed(0)}px ${item.errorPct.toFixed(0)}%${item.held ? " held" : ""}`).join(" · ")}
+                </p>
+              )}
               {debugSnapshot.anchorResiduals.length > 0 && (
                 <p>
-                  {debugSnapshot.anchorResiduals.map((item) => `${item.label} ${item.errorPx.toFixed(0)}px ${item.errorPct.toFixed(0)}%`).join(" · ")}
+                  filtered–model {debugSnapshot.anchorResiduals.map((item) => `${item.label} ${item.errorPx.toFixed(0)}px ${item.errorPct.toFixed(0)}%`).join(" · ")}
                 </p>
               )}
               <button type="button" className="debug-toggle" onClick={resetCalibration}>Reset calibration</button>
@@ -882,16 +1303,26 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
             <aside className="tryon-debug-panel" aria-label="Try-on debug metrics">
               <header>
                 <strong>TRY-ON DEBUG</strong>
-                <span>press D · ?tryonDebug=1</span>
+                <span>median / p95 · D</span>
               </header>
               <dl>
                 <div><dt>inf FPS</dt><dd>{debugSnapshot.inferenceFps}</dd></div>
                 <div><dt>rnd FPS</dt><dd>{debugSnapshot.renderFps}</dd></div>
-                <div><dt>infer</dt><dd>{formatMs(debugSnapshot.inferenceMs)}</dd></div>
-                <div><dt>comp</dt><dd>{formatMs(debugSnapshot.compositeMs)}</dd></div>
-                <div><dt>render</dt><dd>{formatMs(debugSnapshot.renderMs)}</dd></div>
-                <div><dt>pose age</dt><dd>{debugSnapshot.poseAgeMs < 0 ? "—" : formatMs(debugSnapshot.poseAgeMs)}</dd></div>
+                <div><dt>handoff</dt><dd>{formatMs(debugSnapshot.handoffMs)} / {formatMs(debugSnapshot.handoffP95Ms)}</dd></div>
+                <div><dt>infer</dt><dd>{formatMs(debugSnapshot.inferenceMs)} / {formatMs(debugSnapshot.inferenceP95Ms)}</dd></div>
+                <div><dt>bitmap</dt><dd>{formatMs(debugSnapshot.bitmapMs)} / {formatMs(debugSnapshot.bitmapP95Ms)}</dd></div>
+                <div><dt>inference</dt><dd>{debugSnapshot.inferencePath === "worker" ? "worker" : "main-thread blocking"}{debugSnapshot.inferenceFallbackReason ? ` · ${debugSnapshot.inferenceFallbackReason}` : ""}</dd></div>
+                <div><dt>track</dt><dd>{formatMs(debugSnapshot.trackingMs)} / {formatMs(debugSnapshot.trackingP95Ms)}</dd></div>
+                <div><dt>solver</dt><dd>{formatMs(debugSnapshot.solverMs)} / {formatMs(debugSnapshot.solverP95Ms)}</dd></div>
+                <div><dt>comp</dt><dd>{formatMs(debugSnapshot.compositeMs)} / {formatMs(debugSnapshot.compositeP95Ms)}</dd></div>
+                <div><dt>renderer call</dt><dd>{formatMs(debugSnapshot.renderMs)} / {formatMs(debugSnapshot.renderP95Ms)}</dd></div>
+                <div><dt>source age</dt><dd>{debugSnapshot.sourceAgeMs < 0 ? "—" : formatMs(debugSnapshot.sourceAgeMs)}</dd></div>
+                <div><dt>obs age</dt><dd>{debugSnapshot.poseAgeMs < 0 ? "—" : formatMs(debugSnapshot.poseAgeMs)}</dd></div>
+                <div><dt>held age</dt><dd>{debugSnapshot.heldJointAges.length === 0 ? "—" : debugSnapshot.heldJointAges.map((item) => `${item.label} ${formatMs(item.ageMs)}`).join(", ")}</dd></div>
                 <div><dt>camera</dt><dd>{debugSnapshot.cameraProjection}</dd></div>
+                <div><dt>yaw / roll / scale</dt><dd>{debugSnapshot.torsoProjection
+                  ? `${debugSnapshot.torsoProjection.rawYaw?.toFixed(3) ?? "—"} / ${debugSnapshot.torsoProjection.rawRoll?.toFixed(3) ?? "—"} rad / ${debugSnapshot.torsoProjection.scale?.toFixed(3) ?? "—"} · ${debugSnapshot.torsoProjection.status}`
+                  : "—"}</dd></div>
                 <div><dt>delegate</dt><dd>{debugSnapshot.delegate}</dd></div>
                 <div><dt>asset</dt><dd>{debugSnapshot.assetSource}</dd></div>
                 <div><dt>track</dt><dd>{debugSnapshot.trackingState}</dd></div>
@@ -927,11 +1358,18 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
                   <option value="live">Live camera</option>
                   <option value="target">Fixture target</option>
                   <option value="failed">Fixture failed</option>
+                  <option value="vid20261204">Fixture VID 20261204</option>
                 </select>
               </label>
+              {debugSnapshot.filterResiduals.length > 0 && (
+                <p className="tryon-debug-residuals">
+                  raw–filtered{" "}
+                  {debugSnapshot.filterResiduals.map((item) => `${item.label}:${item.errorPx.toFixed(0)}px ${item.errorPct.toFixed(0)}%${item.held ? " held" : ""}`).join(" · ")}
+                </p>
+              )}
               {debugSnapshot.anchorResiduals.length > 0 && (
                 <p className="tryon-debug-residuals">
-                  anchors{" "}
+                  filtered–model{" "}
                   {debugSnapshot.anchorResiduals.map((item) => `${item.label}:${item.errorPx.toFixed(0)}px ${item.errorPct.toFixed(0)}%`).join(" · ")}
                 </p>
               )}

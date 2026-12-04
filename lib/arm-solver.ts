@@ -61,6 +61,13 @@ export type ScreenJointResidual = {
   errorPct: number;
 };
 
+export type FilterLayerResidual = {
+  label: string;
+  errorPx: number;
+  errorPct: number;
+  held: boolean;
+};
+
 export function createArmSolverMemory(): ArmSolverMemory {
   return {
     upper: new THREE.Quaternion(),
@@ -134,9 +141,10 @@ function applySmoothed(
   armed: boolean,
   target: THREE.Quaternion,
   dtSeconds: number,
+  tauSeconds: number | null,
 ) {
   if (!armed) slot.identity();
-  const alpha = dtAlpha(dtSeconds, ARM_SOLVER_TAU);
+  const alpha = tauSeconds === null ? 1 : dtAlpha(dtSeconds, tauSeconds);
   bone.quaternion.copy(slot).slerp(target, alpha);
   slot.copy(bone.quaternion);
 }
@@ -154,8 +162,17 @@ export function solveArmChain(input: {
   solveForearm: boolean;
   bindUpperQuat?: THREE.Quaternion;
   bindForearmQuat?: THREE.Quaternion;
+  /**
+   * undefined keeps the stacked baseline tau. null snaps to the solved target.
+   * A number is an explicit slerp time constant.
+   */
+  quaternionTau?: number | null;
+  /** When false, this frame does not move the bone quaternions. Lengths still update. */
+  applyQuaternion?: boolean;
 }): ArmSolveResult {
   const { chain, bind, memory } = input;
+  const quaternionTau = input.quaternionTau === undefined ? ARM_SOLVER_TAU : input.quaternionTau;
+  const applyQuaternion = input.applyQuaternion !== false;
   const lengths = applyArmLengths(chain.forearm, bind, input.upperRatio, input.forearmRatio);
   chain.root.updateMatrixWorld(true);
 
@@ -170,8 +187,10 @@ export function solveArmChain(input: {
       UPPER_ARM_LIMIT,
       input.bindUpperQuat ?? new THREE.Quaternion(),
     );
-    applySmoothed(chain.upper, memory.upper, memory.hasUpper, target, input.dtSeconds);
-    memory.hasUpper = true;
+    if (applyQuaternion) {
+      applySmoothed(chain.upper, memory.upper, memory.hasUpper, target, input.dtSeconds, quaternionTau);
+      memory.hasUpper = true;
+    }
   }
 
   chain.root.updateMatrixWorld(true);
@@ -186,8 +205,10 @@ export function solveArmChain(input: {
       FOREARM_LIMIT,
       input.bindForearmQuat ?? new THREE.Quaternion(),
     );
-    applySmoothed(chain.forearm, memory.forearm, memory.hasForearm, target, input.dtSeconds);
-    memory.hasForearm = true;
+    if (applyQuaternion) {
+      applySmoothed(chain.forearm, memory.forearm, memory.hasForearm, target, input.dtSeconds, quaternionTau);
+      memory.hasForearm = true;
+    }
   }
 
   chain.root.updateMatrixWorld(true);
@@ -216,4 +237,27 @@ export function residualsFromScreenJoints(
     const errorPx = Math.hypot(pair.modelX - pair.cameraX, pair.modelY - pair.cameraY);
     return { ...pair, errorPx, errorPct: (errorPx / span) * 100 };
   });
+}
+
+/** Distance from the raw observation to the filtered landmark. Held joints stay marked. */
+export function filterLayerResiduals(
+  pairs: { label: string; rawX: number; rawY: number; filteredX: number; filteredY: number; held: boolean }[],
+  shoulderSpanPx: number,
+): FilterLayerResidual[] {
+  const measured = residualsFromScreenJoints(
+    pairs.map((pair) => ({
+      label: pair.label,
+      cameraX: pair.rawX,
+      cameraY: pair.rawY,
+      modelX: pair.filteredX,
+      modelY: pair.filteredY,
+    })),
+    shoulderSpanPx,
+  );
+  return measured.map((item, index) => ({
+    label: item.label,
+    errorPx: item.errorPx,
+    errorPct: item.errorPct,
+    held: pairs[index]?.held ?? false,
+  }));
 }

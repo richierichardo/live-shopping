@@ -59,3 +59,6 @@ Desktop.ini
 .vercel
 .turbo
 *.local
+
+# local phase plans
+plan/

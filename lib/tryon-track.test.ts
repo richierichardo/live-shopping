@@ -6,7 +6,8 @@ import {
   type ProportionSample,
 } from "./tryon-calibration";
 import { armTargetsFromWorld, buildBodyFrame } from "./tryon-coords";
-import { createTrackMemory, dtAlpha, stepTracking, type TrackPose } from "./tryon-track";
+import { readFileSync } from "node:fs";
+import { acceptsFreshCalibration, createTrackMemory, dtAlpha, HOLD_LIMIT_MS, stepTracking, type TrackPose } from "./tryon-track";
 
 const model = {
   shoulderWidth: 0.74,
@@ -139,6 +140,56 @@ describe("tracking state", () => {
     expect(none.state).toBe("acquiring");
     expect(none.reasons).toEqual(["no_shoulders"]);
     expect(none.pose).toBeNull();
+  });
+
+  it("keeps a weak elbow and its observation time through 400 ms", () => {
+    const first = stepTracking(createTrackMemory(), 1000, pose(1), true);
+    const weak = pose(1);
+    weak.leftElbow = { x: 40, y: 140, visibility: 0.1 };
+    weak.leftWrist = { x: 30, y: 200, visibility: 0.1 };
+    const held = stepTracking(first.memory, 1400, weak, true);
+    expect(held.pose!.leftElbow.x).toBe(first.pose!.leftElbow.x);
+    expect(held.pose!.leftElbow.x).not.toBe(40);
+    expect(held.jointObservedAt.leftElbow).toBe(1000);
+    expect(held.jointObservedAt.leftWrist).toBe(1000);
+    expect(held.jointObservedAt.leftShoulder).toBe(1400);
+    expect(held.jointObservedAt.leftHip).toBe(1400);
+  });
+
+  it("writes a new observation time only for joints that are valid again", () => {
+    const first = stepTracking(createTrackMemory(), 1000, pose(1), true);
+    const weakLeft = pose(1);
+    weakLeft.leftElbow = { x: 40, y: 140, visibility: 0.1 };
+    weakLeft.leftWrist = { x: 30, y: 200, visibility: 0.1 };
+    const held = stepTracking(first.memory, 1400, weakLeft, true);
+    const weakRight = pose(1);
+    weakRight.rightElbow = { x: 10, y: 10, visibility: 0.1 };
+    weakRight.rightWrist = { x: 12, y: 12, visibility: 0.1 };
+    const next = stepTracking(held.memory, 1600, weakRight, true);
+    expect(next.jointObservedAt.leftElbow).toBe(1600);
+    expect(next.jointObservedAt.leftWrist).toBe(1600);
+    expect(next.pose!.rightElbow.x).toBe(first.pose!.rightElbow.x);
+    expect(next.jointObservedAt.rightElbow).toBe(1400);
+    expect(next.jointObservedAt.rightWrist).toBe(1400);
+  });
+
+  it("does not refresh joint times while the torso is held, and blocks calibration", () => {
+    const first = stepTracking(createTrackMemory(), 0, pose(1), true);
+    const dropped = stepTracking(first.memory, 100, pose(0), true);
+    expect(dropped.jointObservedAt.leftHip).toBe(0);
+    expect(dropped.jointObservedAt.rightHip).toBe(100);
+    const torso = stepTracking(dropped.memory, 200, null, true);
+    expect(torso.reasons).toEqual(["torso_held"]);
+    expect(torso.jointObservedAt.leftShoulder).toBe(100);
+    expect(torso.jointObservedAt.leftHip).toBe(0);
+    expect(acceptsFreshCalibration("tracking", [])).toBe(true);
+    expect(acceptsFreshCalibration("degraded", ["arm_held"])).toBe(false);
+    expect(acceptsFreshCalibration("degraded", ["hip_filled"])).toBe(false);
+    expect(acceptsFreshCalibration("degraded", ["torso_held"])).toBe(false);
+    expect(acceptsFreshCalibration("lost", [])).toBe(false);
+    expect(HOLD_LIMIT_MS).toBe(500);
+    const modal = readFileSync(new URL("../components/try-on-modal.tsx", import.meta.url), "utf8");
+    expect(modal).toContain("acceptsFreshCalibration");
   });
 });
 

@@ -81,6 +81,7 @@ describe("tryon-coords", () => {
   it("exposes fixture URLs for target and failed replays", () => {
     expect(fixtureUrlForSource("target")).toBe(TRYON_FIXTURES.target);
     expect(fixtureUrlForSource("failed")).toBe(TRYON_FIXTURES.failed);
+    expect(fixtureUrlForSource("vid20261204")).toBe(TRYON_FIXTURES.vid20261204);
     expect(fixtureUrlForSource("live")).toBeNull();
   });
 });

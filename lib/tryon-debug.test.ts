@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   acceptsCalibrationSample,
@@ -8,8 +9,14 @@ import {
   formatMs,
   isTryOnDebugQueryEnabled,
   jointConfidenceFromPose,
+  measureStageMs,
   nextPoseAcceptedAt,
+  noteAcceptedObservation,
+  noteSourceFrame,
+  observationAgeMs,
   snapshotFromMeter,
+  sourceAgeMs,
+  TimingWindow,
 } from "./tryon-debug";
 
 const samplePose = {
@@ -46,15 +53,21 @@ describe("tryon-debug", () => {
     meter.joints = jointConfidenceFromPose(samplePose);
     meter.cameraLandmarks = cameraLandmarksFromPose(samplePose);
     meter.modelJoints = [{ x: 1, y: 2, label: "chest", kind: "model" }];
+    meter.torsoProjection = { status: "outside_supported_yaw", yaw: 0.7, rawYaw: 1.1, rawRoll: 0, roll: 0, scale: null };
 
     const snapshot = snapshotFromMeter(meter, 1100);
     expect(snapshot.delegate).toBe("GPU");
     expect(snapshot.assetSource).toBe("glb");
     expect(snapshot.hideReason).toBe("none");
     expect(snapshot.poseAgeMs).toBe(100);
+    expect(snapshot.heldJointAges).toEqual([]);
+    expect(snapshot.sourceAgeMs).toBe(-1);
     expect(snapshot.inferenceMs).toBeCloseTo(12);
+    expect(snapshot.inferenceP95Ms).toBeCloseTo(12);
     expect(snapshot.cameraLandmarks).toHaveLength(8);
     expect(snapshot.modelJoints[0]?.label).toBe("chest");
+    expect(snapshot.torsoProjection).toEqual(meter.torsoProjection);
+    expect(snapshot.torsoProjection).not.toBe(meter.torsoProjection);
   });
 
   it("parses tryonDebug query and formats helpers", () => {
@@ -78,9 +91,85 @@ describe("tryon-debug", () => {
 
     const meter = createTryOnDebugMeter();
     meter.hideReason = "pose_held";
+    meter.jointObservedAt.leftElbow = 1000;
+    meter.heldJoints = ["leftElbow"];
+    const aged = snapshotFromMeter(meter, 2000);
+    expect(aged.poseAgeMs).toBe(-1);
+    expect(aged.heldJointAges).toEqual([{ label: "leftElbow", ageMs: 1000 }]);
     meter.lastPoseAcceptedAt = nextPoseAcceptedAt(1000, 1800, "pose_held");
     expect(snapshotFromMeter(meter, 1800).poseAgeMs).toBe(800);
     meter.lastPoseAcceptedAt = nextPoseAcceptedAt(meter.lastPoseAcceptedAt, 2600, "pose_held");
     expect(snapshotFromMeter(meter, 2600).poseAgeMs).toBe(1600);
+  });
+
+  it("keeps the source frame when media time repeats and advances it when media time changes", () => {
+    const first = noteSourceFrame(null, 1.25, 1000);
+    const repeat = noteSourceFrame(first, 1.25, 1400);
+    expect(repeat).toBe(first);
+    expect(repeat.frameId).toBe(1);
+    expect(repeat.capturedAt).toBe(1000);
+    expect(sourceAgeMs(repeat, 1400)).toBe(400);
+
+    const next = noteSourceFrame(first, 1.28, 1500);
+    expect(next.frameId).toBe(2);
+    expect(next.capturedAt).toBe(1500);
+    expect(next.mediaTimeSec).toBe(1.28);
+    expect(sourceAgeMs(first, 1500)).toBe(500);
+  });
+
+  it("advances observation age only when a submitted frame is accepted", () => {
+    const accepted = noteAcceptedObservation(null, 2000, true);
+    expect(accepted).toBe(2000);
+    expect(noteAcceptedObservation(accepted, 2600, false)).toBe(2000);
+    expect(observationAgeMs(accepted, 2600)).toBe(600);
+
+    const source = noteSourceFrame(null, 0.5, 1800);
+    const rejectedSource = noteSourceFrame(source, 0.54, 2500);
+    const stillAccepted = noteAcceptedObservation(accepted, 2500, false);
+    expect(rejectedSource.frameId).toBe(2);
+    expect(sourceAgeMs(rejectedSource, 2700)).toBe(200);
+    expect(stillAccepted).toBe(2000);
+    expect(observationAgeMs(stillAccepted, 2700)).toBe(700);
+
+    const replaced = noteAcceptedObservation(stillAccepted, 3000, true);
+    expect(replaced).toBe(3000);
+    expect(observationAgeMs(replaced, 3000)).toBe(0);
+  });
+
+  it("reports nearest-rank median and p95 inside a bounded window", () => {
+    const window = new TimingWindow(30);
+    window.push(Number.NaN);
+    window.push(Number.POSITIVE_INFINITY);
+    expect(window.size()).toBe(0);
+    expect(window.median()).toBe(0);
+    expect(window.p95()).toBe(0);
+
+    for (let value = 1; value <= 31; value += 1) window.push(value);
+    expect(window.size()).toBe(30);
+    expect(window.median()).toBe(16);
+    expect(window.p95()).toBe(30);
+
+    const solverMs = measureStageMs(10, 18);
+    const rendererCallMs = measureStageMs(20, 21);
+    expect(solverMs).toBe(8);
+    expect(rendererCallMs).toBe(1);
+    expect(solverMs).not.toBe(rendererCallMs);
+  });
+
+  it("times the renderer call apart from joint projection and the arm solver", () => {
+    const source = readFileSync(new URL("./garment-3d.ts", import.meta.url), "utf8");
+    const renderAt = source.indexOf("const renderStarted = performance.now();");
+    const renderBlock = source.slice(renderAt, source.indexOf("hideReason = reason;", renderAt));
+    expect(renderBlock).toContain("renderer.render(scene, camera)");
+    expect(renderBlock).toContain("measureStageMs(renderStarted, performance.now())");
+    expect(renderBlock).not.toContain("collectModelJoints");
+    expect(renderBlock).not.toContain("solveSide");
+
+    const solverAt = source.indexOf("const solverStarted = performance.now();");
+    const solverBlock = source.slice(solverAt, source.indexOf("wristsReady = true;", solverAt));
+    expect(solverBlock).toContain("solveSide(\"L\"");
+    expect(solverBlock).toContain("measureStageMs(solverStarted, performance.now())");
+    expect(solverBlock).toContain("solverRan = true");
+    expect(solverBlock).not.toContain("renderer.render");
   });
 });

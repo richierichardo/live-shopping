@@ -18,10 +18,17 @@ import {
   solveArmChain,
   type ArmSolverMemory,
 } from "./arm-solver";
+import { LIVE_QUATERNION_TAU } from "./tryon-filter-baseline";
 import { buildModelAnchors, computeAnchorFit, type AnchorResidual, type ModelAnchorPoints } from "./tryon-anchors";
 import { measureBodyProxy } from "./tryon-body";
 import type { HeadPoints } from "./tryon-mask";
-import type { DebugScreenJoint, SegmentLengthReport, TryOnAssetSource, TryOnHideReason } from "./tryon-debug";
+import {
+  measureStageMs,
+  type DebugScreenJoint,
+  type SegmentLengthReport,
+  type TryOnAssetSource,
+  type TryOnHideReason,
+} from "./tryon-debug";
 import {
   createHeldProjection,
   createTryOnCamera,
@@ -35,6 +42,7 @@ import {
   torsoPlaneHeight,
   TORSO_PLANE_DISTANCE,
   trackedGroupYaw,
+  type TorsoProjectionDiagnostic,
 } from "./tryon-camera";
 import {
   buildBodyFrame,
@@ -42,7 +50,7 @@ import {
   stageToOrtho,
   type Vec3,
 } from "./tryon-coords";
-import type { TrackingState } from "./tryon-track";
+import { SHOULDER_VIS_MIN, type TrackingState } from "./tryon-track";
 
 export { GARMENT_RIG } from "./garment-rig";
 export { stageToOrtho, orthoToStage, buildBodyFrame } from "./tryon-coords";
@@ -55,13 +63,18 @@ export type GarmentAssetInfo = {
 
 export type GarmentDebugFrame = {
   hideReason: TryOnHideReason;
+  /** Milliseconds inside renderer.render. Not a GPU timestamp and not the solver. */
   lastRenderMs: number;
+  /** Milliseconds spent solving the arm chain. Zero when this update did not solve. */
+  lastSolverMs: number;
+  solverRan: boolean;
   modelJoints: DebugScreenJoint[];
   asset: GarmentAssetInfo;
   anchorResiduals: AnchorResidual[];
   modelAnchors: ModelAnchorPoints | null;
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
+  torsoProjection: TorsoProjectionDiagnostic | null;
 };
 
 export type ScreenPoint = { x: number; y: number; visibility?: number };
@@ -87,6 +100,31 @@ export type GarmentPose = {
   };
 };
 
+export function cloneGarmentPose(pose: GarmentPose): GarmentPose {
+  const screen = (point: ScreenPoint): ScreenPoint => ({ x: point.x, y: point.y, visibility: point.visibility });
+  const world = (point: WorldPoint): WorldPoint => ({ x: point.x, y: point.y, z: point.z, visibility: point.visibility });
+  return {
+    leftShoulder: screen(pose.leftShoulder),
+    rightShoulder: screen(pose.rightShoulder),
+    leftElbow: screen(pose.leftElbow),
+    rightElbow: screen(pose.rightElbow),
+    leftWrist: screen(pose.leftWrist),
+    rightWrist: screen(pose.rightWrist),
+    leftHip: screen(pose.leftHip),
+    rightHip: screen(pose.rightHip),
+    world: {
+      leftShoulder: world(pose.world.leftShoulder),
+      rightShoulder: world(pose.world.rightShoulder),
+      leftElbow: world(pose.world.leftElbow),
+      rightElbow: world(pose.world.rightElbow),
+      leftWrist: world(pose.world.leftWrist),
+      rightWrist: world(pose.world.rightWrist),
+      leftHip: world(pose.world.leftHip),
+      rightHip: world(pose.world.rightHip),
+    },
+  };
+}
+
 export type GarmentRendererOptions = {
   productName: string;
   color?: string;
@@ -106,8 +144,10 @@ export type PoseUpdateOptions = {
   hideGarment?: boolean;
   /** Relative arm-length scales from proportion calibration. 1 = bind length. */
   segmentScales?: { upperL: number; upperR: number; forearmL: number; forearmR: number };
-  /** Seconds since the previous pose update, for time-based slerp. */
+  /** Seconds since the previous pose update. Used when a quaternion tau is set. */
   dtSeconds?: number;
+  /** null snaps the solved arm quaternion. A number slerps with that time constant. */
+  quaternionTau?: number | null;
   trackingState?: TrackingState;
 };
 
@@ -166,6 +206,21 @@ function garmentFromProcedural(
   return buildGarment(productName, color, { sleeveLength });
 }
 
+/** The shipped GLB can contain stale exported inverse bind matrices. Capture
+ * the actual updated hierarchy and rebind once; runtime and asset QA share it.
+ */
+export function bindGarmentSkeleton(root: THREE.Object3D, bones: BoneMap, meshes: THREE.SkinnedMesh[]) {
+  root.updateMatrixWorld(true);
+  const skeleton = new THREE.Skeleton(GARMENT_RIG.bones.map((name) => bones.get(name)!));
+  for (const mesh of meshes) {
+    // Skeleton construction captured inverses once from the updated bones.
+    // Supplying the mesh bind matrix avoids recomputing them for every mesh.
+    mesh.bind(skeleton, mesh.matrixWorld);
+    mesh.normalizeSkinWeights();
+  }
+  return skeleton;
+}
+
 async function garmentFromGlb(
   url: string,
   productName: string,
@@ -212,13 +267,7 @@ async function garmentFromGlb(
   }
 
   // Re-bind every skinned mesh to one shared skeleton built from contract bones.
-  root.updateMatrixWorld(true);
-  const orderedBones = GARMENT_RIG.bones.map((name) => bones.get(name)!);
-  const skeleton = new THREE.Skeleton(orderedBones);
-  for (const mesh of meshes) {
-    mesh.bind(skeleton);
-    mesh.normalizeSkinWeights();
-  }
+  const skeleton = bindGarmentSkeleton(root, bones, meshes);
 
   if (!collar) {
     collar = new THREE.Mesh(
@@ -238,7 +287,6 @@ async function garmentFromGlb(
   }
 
   root.updateMatrixWorld(true);
-  skeleton.calculateInverses();
   return { root, bones, skeleton, meshes, textures, collar };
 }
 
@@ -338,7 +386,10 @@ export async function createGarment3DRenderer(
   let skeletonOnly = false;
   let hideGarment = false;
   let hideReason: TryOnHideReason = "inactive";
+  let torsoProjection: TorsoProjectionDiagnostic | null = null;
   let lastRenderMs = 0;
+  let lastSolverMs = 0;
+  let solverRan = false;
   let modelJoints: DebugScreenJoint[] = [];
   let anchorResiduals: AnchorResidual[] = [];
   let segmentLengths = emptySegmentLengths();
@@ -444,11 +495,10 @@ export async function createGarment3DRenderer(
     modelJoints = next;
   };
 
-  const finishRender = (width: number, height: number, reason: TryOnHideReason) => {
-    const started = performance.now();
+  const finishRender = (width: number, height: number, reason: TryOnHideReason, jointsCollected = false) => {
     applySkeletonOnlyVisibility();
-    if (garmentGroup.visible) collectModelJoints(width, height);
-    else modelJoints = [];
+    if (!garmentGroup.visible) modelJoints = [];
+    else if (!jointsCollected) collectModelJoints(width, height);
     if (reason === "none") {
       captureHeldPose();
       heldProjection.accept(
@@ -456,8 +506,9 @@ export async function createGarment3DRenderer(
         performance.now(),
       );
     }
+    const renderStarted = performance.now();
     renderer.render(scene, camera);
-    lastRenderMs = performance.now() - started;
+    lastRenderMs = measureStageMs(renderStarted, performance.now());
     hideReason = reason;
   };
 
@@ -487,6 +538,7 @@ export async function createGarment3DRenderer(
   };
 
   const inspect = (width: number, height: number) => {
+    torsoProjection = null;
     resize(width, height);
     releaseHeldPose();
     hideGarment = false;
@@ -558,6 +610,8 @@ export async function createGarment3DRenderer(
   };
 
   const updatePose = (pose: GarmentPose | null, width: number, height: number, options?: PoseUpdateOptions) => {
+    solverRan = false;
+    torsoProjection = null;
     resize(width, height);
     if (typeof options?.skeletonOnly === "boolean") {
       skeletonOnly = options.skeletonOnly;
@@ -599,15 +653,22 @@ export async function createGarment3DRenderer(
       return;
     }
 
-    const leftShoulder = screenToWorld(pose.leftShoulder.x, pose.leftShoulder.y, width, height, 0);
-    const rightShoulder = screenToWorld(pose.rightShoulder.x, pose.rightShoulder.y, width, height, 0);
-    const leftHip = screenToWorld(pose.leftHip.x, pose.leftHip.y, width, height, 0);
-    const rightHip = screenToWorld(pose.rightHip.x, pose.rightHip.y, width, height, 0);
-
-    const shoulderMid = leftShoulder.clone().add(rightShoulder).multiplyScalar(0.5);
-    const hipMid = leftHip.clone().add(rightHip).multiplyScalar(0.5);
-
-    resetBones();
+    const shoulderConfidence = Math.min(pose.leftShoulder.visibility ?? 0, pose.rightShoulder.visibility ?? 0,
+      pose.world.leftShoulder.visibility ?? pose.leftShoulder.visibility ?? 0,
+      pose.world.rightShoulder.visibility ?? pose.rightShoulder.visibility ?? 0);
+    if (!Number.isFinite(shoulderConfidence) || shoulderConfidence < SHOULDER_VIS_MIN) {
+      holdOrHide(width, height, "low_confidence");
+      return;
+    }
+    const yaw = trackedGroupYaw(pose.world.leftShoulder, pose.world.rightShoulder);
+    torsoProjection = { ...yaw, scale: null };
+    if (yaw.status !== "supported") {
+      holdOrHide(width, height, "unsupported_orientation");
+      return;
+    }
+    const groupQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+      0, yaw.yaw, yaw.roll,
+    ));
     const segments = options?.segmentScales ?? { upperL: 1, upperR: 1, forearmL: 1, forearmR: 1 };
     const shoulderSpanPx = Math.hypot(pose.rightShoulder.x - pose.leftShoulder.x, pose.rightShoulder.y - pose.leftShoulder.y);
     const placement = perspectiveShoulderPlacement({
@@ -618,20 +679,33 @@ export async function createGarment3DRenderer(
       shoulderMidY: (pose.leftShoulder.y + pose.rightShoulder.y) * 0.5,
       shoulderSpanPx,
       modelShoulderWidth: modelAnchors.shoulderWidth,
+      orientation: {
+        left: pose.leftShoulder,
+        right: pose.rightShoulder,
+        quaternion: groupQuaternion,
+        bindShoulderSpan: {
+          x: modelAnchors.shoulderR.x - modelAnchors.shoulderL.x,
+          y: modelAnchors.shoulderR.y - modelAnchors.shoulderL.y,
+          z: modelAnchors.shoulderR.z - modelAnchors.shoulderL.z,
+        },
+      },
       shoulderLocal: {
         x: (modelAnchors.shoulderL.x + modelAnchors.shoulderR.x) * 0.5 + fit.rootOffset.x,
         y: (modelAnchors.shoulderL.y + modelAnchors.shoulderR.y) * 0.5 + fit.rootOffset.y,
         z: (modelAnchors.shoulderL.z + modelAnchors.shoulderR.z) * 0.5 + fit.rootOffset.z,
       },
     });
-    const shoulderRoll = Math.atan2(rightShoulder.y - leftShoulder.y, rightShoulder.x - leftShoulder.x);
-    const torsoLean = Math.atan2(shoulderMid.x - hipMid.x, shoulderMid.y - hipMid.y);
-    const yaw = trackedGroupYaw(pose.world.leftShoulder.z, pose.world.rightShoulder.z);
+    if (!placement) {
+      holdOrHide(width, height, "calibration_failed");
+      return;
+    }
+    torsoProjection.scale = placement.scale;
+    resetBones();
 
     garmentGroup.visible = true;
     garmentGroup.position.set(placement.position.x, placement.position.y, placement.position.z);
     garmentGroup.scale.setScalar(placement.scale);
-    garmentGroup.rotation.set(0, yaw, THREE.MathUtils.clamp(shoulderRoll * 0.85 + torsoLean * 0.2, -0.4, 0.4));
+    garmentGroup.quaternion.copy(groupQuaternion);
     garment.root.position.set(fit.rootOffset.x, fit.rootOffset.y, fit.rootOffset.z);
     garmentGroup.updateMatrixWorld(true);
 
@@ -659,9 +733,15 @@ export async function createGarment3DRenderer(
       pose.world.rightShoulder.z - pose.world.leftShoulder.z,
     );
     const rootOffset = { x: garment.root.position.x, y: garment.root.position.y, z: garment.root.position.z };
+    // Depth relative to actual shoulder sockets, not the root plane. Rotation
+    // of a root offset under roll+yaw can change the shoulder-midpoint Z.
+    const shoulderPlaneZ = (
+      garment.bones.get("shoulder.L")!.getWorldPosition(new THREE.Vector3()).z
+      + garment.bones.get("shoulder.R")!.getWorldPosition(new THREE.Vector3()).z
+    ) * 0.5;
     const screenJoint = (screenX: number, screenY: number, jointWorldZ: number) => {
       const planeZ = armJointPlaneZ({
-        torsoPlaneZ: placement.position.z,
+        torsoPlaneZ: shoulderPlaneZ,
         shoulderWorldZ,
         jointWorldZ,
         worldShoulderMeters,
@@ -722,6 +802,7 @@ export async function createGarment3DRenderer(
         upperRatio: side === "L" ? segments.upperL : segments.upperR,
         forearmRatio: side === "L" ? segments.forearmL : segments.forearmR,
         dtSeconds: options?.dtSeconds ?? 1 / 30,
+        quaternionTau: options?.quaternionTau !== undefined ? options.quaternionTau : LIVE_QUATERNION_TAU,
         solveUpper: Boolean(arm) && shoulderVis > 0.3 && elbowVis > 0.3,
         solveForearm: Boolean(arm) && elbowVis > 0.3 && wristVis > 0.3,
         bindUpperQuat: bindArmQuats.get(`upper_arm.${side}`),
@@ -731,8 +812,11 @@ export async function createGarment3DRenderer(
       return solved;
     };
 
+    const solverStarted = performance.now();
     const leftSolved = solveSide("L", leftArm, pose.leftShoulder.visibility ?? 1, pose.leftElbow.visibility ?? 1, pose.leftWrist.visibility ?? 1);
     const rightSolved = solveSide("R", rightArm, pose.rightShoulder.visibility ?? 1, pose.rightElbow.visibility ?? 1, pose.rightWrist.visibility ?? 1);
+    lastSolverMs = measureStageMs(solverStarted, performance.now());
+    solverRan = true;
     wristsReady = true;
     segmentLengths = {
       upperL: { target: leftSolved.upperTarget, actual: leftSolved.upperActual },
@@ -741,26 +825,23 @@ export async function createGarment3DRenderer(
       forearmR: { target: rightSolved.forearmTarget, actual: rightSolved.forearmActual },
     };
 
-    const projectBone = (name: (typeof GARMENT_RIG.bones)[number]) => {
-      garment.bones.get(name)!.getWorldPosition(_jointWorld);
-      return projectWorldToStage(camera, toVec3(_jointWorld), width, height);
-    };
-    const projectWrist = (side: "L" | "R") => projectWorldToStage(camera, toVec3(wristWorld[side]), width, height);
-    const upperL = projectBone("upper_arm.L");
-    const upperR = projectBone("upper_arm.R");
-    const elbowL = projectBone("forearm.L");
-    const elbowR = projectBone("forearm.R");
-    const wristL = projectWrist("L");
-    const wristR = projectWrist("R");
-    anchorResiduals = residualsFromScreenJoints([
-      { label: "shoulder.L", cameraX: pose.leftShoulder.x, cameraY: pose.leftShoulder.y, modelX: upperL.x, modelY: upperL.y },
-      { label: "elbow.L", cameraX: pose.leftElbow.x, cameraY: pose.leftElbow.y, modelX: elbowL.x, modelY: elbowL.y },
-      { label: "wrist.L", cameraX: pose.leftWrist.x, cameraY: pose.leftWrist.y, modelX: wristL.x, modelY: wristL.y },
-      { label: "shoulder.R", cameraX: pose.rightShoulder.x, cameraY: pose.rightShoulder.y, modelX: upperR.x, modelY: upperR.y },
-      { label: "elbow.R", cameraX: pose.rightElbow.x, cameraY: pose.rightElbow.y, modelX: elbowR.x, modelY: elbowR.y },
-      { label: "wrist.R", cameraX: pose.rightWrist.x, cameraY: pose.rightWrist.y, modelX: wristR.x, modelY: wristR.y },
-    ], shoulderSpanPx);
-    finishRender(width, height, "none");
+    // Collect once AFTER solving. Overlay and residuals share actual projected
+    // joints: shoulder sockets are distinct from upper-arm origins.
+    collectModelJoints(width, height);
+    const projected = new Map(modelJoints.map((joint) => [joint.label, joint]));
+    const residualPairs = [
+      { label: "shoulder.L", bone: "shoulder.L", target: pose.leftShoulder },
+      { label: "elbow.L", bone: "forearm.L", target: pose.leftElbow },
+      { label: "wrist.L", bone: "wrist.L", target: pose.leftWrist },
+      { label: "shoulder.R", bone: "shoulder.R", target: pose.rightShoulder },
+      { label: "elbow.R", bone: "forearm.R", target: pose.rightElbow },
+      { label: "wrist.R", bone: "wrist.R", target: pose.rightWrist },
+    ];
+    anchorResiduals = residualsFromScreenJoints(residualPairs.map(({ label, bone, target }) => {
+      const actual = projected.get(bone)!;
+      return { label, cameraX: target.x, cameraY: target.y, modelX: actual.x, modelY: actual.y };
+    }), shoulderSpanPx);
+    finishRender(width, height, "none", true);
   };
 
   return {
@@ -775,6 +856,8 @@ export async function createGarment3DRenderer(
       return {
         hideReason,
         lastRenderMs,
+        lastSolverMs,
+        solverRan,
         modelJoints: modelJoints.slice(),
         asset: { ...assetInfo },
         anchorResiduals: anchorResiduals.slice(),
@@ -786,6 +869,7 @@ export async function createGarment3DRenderer(
           forearmR: { ...segmentLengths.forearmR },
         },
         cameraProjection: PERSPECTIVE_CAMERA_LABEL,
+        torsoProjection: torsoProjection ? { ...torsoProjection } : null,
       };
     },
     setSkeletonOnly(enabled: boolean) {

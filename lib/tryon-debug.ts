@@ -1,10 +1,14 @@
 /** Live try-on debug instrumentation — metrics only, no frame upload. */
 
+import { emptyJointObservedAt, type HeldJoint, type JointObservedAt } from "./tryon-track";
+import type { TorsoProjectionDiagnostic } from "./tryon-camera";
+
 export type TryOnHideReason =
   | "none"
   | "null_pose"
   | "low_confidence"
   | "calibration_failed"
+  | "unsupported_orientation"
   | "tracking_lost"
   | "pose_held"
   | "inactive";
@@ -12,6 +16,46 @@ export type TryOnHideReason =
 /** A fresh solve replaces the accepted time. A held pose keeps the previous time so age keeps growing. */
 export function nextPoseAcceptedAt(previous: number | null, now: number, hideReason: TryOnHideReason) {
   return hideReason === "none" ? now : previous;
+}
+
+/**
+ * One submitted video frame. `capturedAt` is the monotonic clock when the new
+ * media time was noticed. It is not `video.currentTime` and not motion-to-photon.
+ */
+export type SourceFrame = {
+  frameId: number;
+  mediaTimeSec: number;
+  capturedAt: number;
+};
+
+/** Same media time keeps the record. A different media time mints the next frame id. */
+export function noteSourceFrame(previous: SourceFrame | null, mediaTimeSec: number, now: number): SourceFrame {
+  if (previous && previous.mediaTimeSec === mediaTimeSec) return previous;
+  return {
+    frameId: (previous?.frameId ?? 0) + 1,
+    mediaTimeSec,
+    capturedAt: now,
+  };
+}
+
+/** A rejected or repeated frame keeps the previous accept time. */
+export function noteAcceptedObservation(previous: number | null, now: number, accepted: boolean): number | null {
+  return accepted ? now : previous;
+}
+
+export function sourceAgeMs(frame: SourceFrame | null, now: number) {
+  if (!frame) return -1;
+  return Math.max(0, now - frame.capturedAt);
+}
+
+export function observationAgeMs(acceptedAt: number | null, now: number) {
+  if (acceptedAt == null) return -1;
+  return Math.max(0, now - acceptedAt);
+}
+
+/** Difference of two monotonic readings, in milliseconds. */
+export function measureStageMs(startedAt: number, endedAt: number) {
+  return endedAt - startedAt;
 }
 
 /** Held, lost, and rejected frames stay out of proportion calibration. */
@@ -40,7 +84,14 @@ export type DebugScreenJoint = {
   x: number;
   y: number;
   label: string;
-  kind: "camera" | "model";
+  kind: "raw" | "camera" | "model";
+};
+
+export type FilterGapResidual = {
+  label: string;
+  errorPx: number;
+  errorPct: number;
+  held: boolean;
 };
 
 export type DebugAnchorResidual = {
@@ -68,20 +119,42 @@ export const EMPTY_SEGMENT_LENGTHS: SegmentLengthReport = {
 export type TryOnDebugSnapshot = {
   inferenceFps: number;
   renderFps: number;
+  frameId: number;
+  appliedFrameId: number;
+  handoffMs: number;
+  handoffP95Ms: number;
   inferenceMs: number;
+  inferenceP95Ms: number;
+  bitmapMs: number;
+  bitmapP95Ms: number;
+  trackingMs: number;
+  trackingP95Ms: number;
+  solverMs: number;
+  solverP95Ms: number;
   compositeMs: number;
+  compositeP95Ms: number;
   renderMs: number;
+  renderP95Ms: number;
+  /** Age of the latest submitted source frame. Not motion-to-photon. */
+  sourceAgeMs: number;
+  /** Age of the last accepted pose. Repeated renders do not reset it. */
   poseAgeMs: number;
+  /** Age of held joints from their own last valid observation, not the frame clock. */
+  heldJointAges: { label: string; ageMs: number }[];
   joints: JointConfidenceMap;
+  inferencePath: "main-thread blocking" | "worker";
+  inferenceFallbackReason: string | null;
   delegate: TryOnDelegate;
   assetSource: TryOnAssetSource;
   assetFallbackReason: string | null;
   hideReason: TryOnHideReason;
   cameraLandmarks: DebugScreenJoint[];
+  rawLandmarks: DebugScreenJoint[];
   modelJoints: DebugScreenJoint[];
   skeletonOnly: boolean;
-  videoSource: "live" | "target" | "failed";
+  videoSource: "live" | "target" | "failed" | "vid20261204";
   anchorResiduals: DebugAnchorResidual[];
+  filterResiduals: FilterGapResidual[];
   trackingState: TryOnTrackingState;
   trackingReasons: string[];
   shoulderRatio: number;
@@ -89,6 +162,7 @@ export type TryOnDebugSnapshot = {
   upperArmRatio: number;
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
+  torsoProjection: TorsoProjectionDiagnostic | null;
 };
 
 export const EMPTY_JOINT_CONFIDENCE: JointConfidenceMap = {
@@ -106,20 +180,39 @@ export function emptyDebugSnapshot(partial?: Partial<TryOnDebugSnapshot>): TryOn
   return {
     inferenceFps: 0,
     renderFps: 0,
+    frameId: 0,
+    appliedFrameId: 0,
+    handoffMs: 0,
+    handoffP95Ms: 0,
     inferenceMs: 0,
+    inferenceP95Ms: 0,
+    bitmapMs: 0,
+    bitmapP95Ms: 0,
+    trackingMs: 0,
+    trackingP95Ms: 0,
+    solverMs: 0,
+    solverP95Ms: 0,
     compositeMs: 0,
+    compositeP95Ms: 0,
     renderMs: 0,
-    poseAgeMs: 0,
+    renderP95Ms: 0,
+    sourceAgeMs: -1,
+    poseAgeMs: -1,
+    heldJointAges: [],
     joints: { ...EMPTY_JOINT_CONFIDENCE },
+    inferencePath: "main-thread blocking",
+    inferenceFallbackReason: null,
     delegate: "unknown",
     assetSource: "procedural",
     assetFallbackReason: null,
     hideReason: "inactive",
     cameraLandmarks: [],
+    rawLandmarks: [],
     modelJoints: [],
     skeletonOnly: false,
     videoSource: "live",
     anchorResiduals: [],
+    filterResiduals: [],
     trackingState: "acquiring",
     trackingReasons: [],
     shoulderRatio: 1,
@@ -132,18 +225,32 @@ export function emptyDebugSnapshot(partial?: Partial<TryOnDebugSnapshot>): TryOn
       forearmR: { target: 0, actual: 0 },
     },
     cameraProjection: "perspective 55°",
+    torsoProjection: null,
     ...partial,
   };
 }
 
-/** Rolling average helper for millisecond timings. */
+/** Nearest-rank percentile. `p` is 0–100. An empty sample returns 0. */
+export function percentileNearestRank(sorted: readonly number[], p: number) {
+  if (sorted.length === 0) return 0;
+  const rank = Math.ceil((p / 100) * sorted.length);
+  const index = Math.min(sorted.length - 1, Math.max(0, rank - 1));
+  return sorted[index]!;
+}
+
+/** Rolling window for millisecond timings. Capacity stays bounded. */
 export class TimingWindow {
   private values: number[] = [];
   constructor(private readonly capacity = 30) {}
 
   push(ms: number) {
+    if (!Number.isFinite(ms)) return;
     this.values.push(ms);
     if (this.values.length > this.capacity) this.values.shift();
+  }
+
+  size() {
+    return this.values.length;
   }
 
   average() {
@@ -151,6 +258,14 @@ export class TimingWindow {
     let sum = 0;
     for (const value of this.values) sum += value;
     return sum / this.values.length;
+  }
+
+  median() {
+    return percentileNearestRank([...this.values].sort((a, b) => a - b), 50);
+  }
+
+  p95() {
+    return percentileNearestRank([...this.values].sort((a, b) => a - b), 95);
   }
 
   last() {
@@ -174,51 +289,76 @@ export class FpsCounter {
 }
 
 export type TryOnDebugMeterState = {
+  handoffMs: TimingWindow;
   inferenceMs: TimingWindow;
+  trackingMs: TimingWindow;
+  solverMs: TimingWindow;
   compositeMs: TimingWindow;
   renderMs: TimingWindow;
   inferenceFps: FpsCounter;
   renderFps: FpsCounter;
+  sourceFrame: SourceFrame | null;
   lastPoseAcceptedAt: number | null;
+  appliedFrameId: number;
+  bitmapMs: TimingWindow;
+  inferencePath: "main-thread blocking" | "worker";
+  inferenceFallbackReason: string | null;
   delegate: TryOnDelegate;
   assetSource: TryOnAssetSource;
   assetFallbackReason: string | null;
   hideReason: TryOnHideReason;
   joints: JointConfidenceMap;
   cameraLandmarks: DebugScreenJoint[];
+  rawLandmarks: DebugScreenJoint[];
   modelJoints: DebugScreenJoint[];
   skeletonOnly: boolean;
-  videoSource: "live" | "target" | "failed";
+  videoSource: "live" | "target" | "failed" | "vid20261204";
   anchorResiduals: DebugAnchorResidual[];
+  filterResiduals: FilterGapResidual[];
   trackingState: TryOnTrackingState;
   trackingReasons: string[];
+  heldJoints: HeldJoint[];
+  jointObservedAt: JointObservedAt;
   shoulderRatio: number;
   torsoRatio: number;
   upperArmRatio: number;
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
+  torsoProjection: TorsoProjectionDiagnostic | null;
 };
 
 export function createTryOnDebugMeter(): TryOnDebugMeterState {
   return {
+    handoffMs: new TimingWindow(),
     inferenceMs: new TimingWindow(),
+    trackingMs: new TimingWindow(),
+    solverMs: new TimingWindow(),
     compositeMs: new TimingWindow(),
     renderMs: new TimingWindow(),
     inferenceFps: new FpsCounter(),
     renderFps: new FpsCounter(),
+    sourceFrame: null,
     lastPoseAcceptedAt: null,
+    appliedFrameId: 0,
+    bitmapMs: new TimingWindow(),
+    inferencePath: "main-thread blocking",
+    inferenceFallbackReason: null,
     delegate: "unknown",
     assetSource: "procedural",
     assetFallbackReason: null,
     hideReason: "inactive",
     joints: { ...EMPTY_JOINT_CONFIDENCE },
     cameraLandmarks: [],
+    rawLandmarks: [],
     modelJoints: [],
     skeletonOnly: false,
     videoSource: "live",
     anchorResiduals: [],
+    filterResiduals: [],
     trackingState: "acquiring",
     trackingReasons: [],
+    heldJoints: [],
+    jointObservedAt: emptyJointObservedAt(),
     shoulderRatio: 1,
     torsoRatio: 1,
     upperArmRatio: 1,
@@ -229,6 +369,7 @@ export function createTryOnDebugMeter(): TryOnDebugMeterState {
       forearmR: { target: 0, actual: 0 },
     },
     cameraProjection: "perspective 55°",
+    torsoProjection: null,
   };
 }
 
@@ -236,20 +377,43 @@ export function snapshotFromMeter(meter: TryOnDebugMeterState, now = performance
   return {
     inferenceFps: meter.inferenceFps.fps(),
     renderFps: meter.renderFps.fps(),
-    inferenceMs: meter.inferenceMs.average(),
-    compositeMs: meter.compositeMs.average(),
-    renderMs: meter.renderMs.average(),
-    poseAgeMs: meter.lastPoseAcceptedAt == null ? -1 : Math.max(0, now - meter.lastPoseAcceptedAt),
+    frameId: meter.sourceFrame?.frameId ?? 0,
+    appliedFrameId: meter.appliedFrameId,
+    handoffMs: meter.handoffMs.median(),
+    handoffP95Ms: meter.handoffMs.p95(),
+    inferenceMs: meter.inferenceMs.median(),
+    inferenceP95Ms: meter.inferenceMs.p95(),
+    bitmapMs: meter.bitmapMs.median(),
+    bitmapP95Ms: meter.bitmapMs.p95(),
+    trackingMs: meter.trackingMs.median(),
+    trackingP95Ms: meter.trackingMs.p95(),
+    solverMs: meter.solverMs.median(),
+    solverP95Ms: meter.solverMs.p95(),
+    compositeMs: meter.compositeMs.median(),
+    compositeP95Ms: meter.compositeMs.p95(),
+    renderMs: meter.renderMs.median(),
+    renderP95Ms: meter.renderMs.p95(),
+    sourceAgeMs: sourceAgeMs(meter.sourceFrame, now),
+    poseAgeMs: observationAgeMs(meter.lastPoseAcceptedAt, now),
+    heldJointAges: meter.heldJoints.flatMap((joint) => {
+      const observedAt = meter.jointObservedAt[joint];
+      if (observedAt == null) return [];
+      return [{ label: joint, ageMs: Math.max(0, now - observedAt) }];
+    }),
     joints: { ...meter.joints },
+    inferencePath: meter.inferencePath,
+    inferenceFallbackReason: meter.inferenceFallbackReason,
     delegate: meter.delegate,
     assetSource: meter.assetSource,
     assetFallbackReason: meter.assetFallbackReason,
     hideReason: meter.hideReason,
     cameraLandmarks: meter.cameraLandmarks.slice(),
+    rawLandmarks: meter.rawLandmarks.slice(),
     modelJoints: meter.modelJoints.slice(),
     skeletonOnly: meter.skeletonOnly,
     videoSource: meter.videoSource,
     anchorResiduals: meter.anchorResiduals.slice(),
+    filterResiduals: meter.filterResiduals.slice(),
     trackingState: meter.trackingState,
     trackingReasons: meter.trackingReasons.slice(),
     shoulderRatio: meter.shoulderRatio,
@@ -262,6 +426,7 @@ export function snapshotFromMeter(meter: TryOnDebugMeterState, now = performance
       forearmR: { ...meter.segmentLengths.forearmR },
     },
     cameraProjection: meter.cameraProjection,
+    torsoProjection: meter.torsoProjection ? { ...meter.torsoProjection } : null,
   };
 }
 
@@ -315,6 +480,11 @@ export function cameraLandmarksFromPose(pose: {
     label,
     kind: "camera" as const,
   }));
+}
+
+/** A held joint is an empty marker. It is not a new raw observation. */
+export function rawLandmarkIsFresh(held: boolean): boolean {
+  return !held;
 }
 
 export function isTryOnDebugQueryEnabled(search: string | null | undefined): boolean {
