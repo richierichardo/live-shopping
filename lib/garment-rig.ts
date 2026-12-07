@@ -5,8 +5,8 @@ export const GARMENT_RIG = {
   upAxis: "+Y",
   bones: [
     "root", "pelvis", "spine", "chest", "neck",
-    "shoulder.L", "upper_arm.L", "forearm.L",
-    "shoulder.R", "upper_arm.R", "forearm.R",
+    "shoulder.L", "upper_arm.L", "forearm.L", "wrist.L",
+    "shoulder.R", "upper_arm.R", "forearm.R", "wrist.R",
   ],
 } as const;
 

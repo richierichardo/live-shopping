@@ -86,7 +86,7 @@ describe("arm solver on a Three.js skeleton", () => {
     const chain = chainOf(built, "L");
     const origin = rootPoint(chain.root, chain.upper);
     const elbowBind = rootPoint(chain.root, chain.forearm);
-    const wristBind = chain.root.worldToLocal(chain.forearm.localToWorld(built.bind.L.forearmRest.clone()));
+    const wristBind = rootPoint(chain.root, built.bones.get("wrist.L")!);
     const solved = solve(chain, built.bind.L, elbowBind, wristBind);
     expect(solved.elbow.distanceTo(elbowBind)).toBeLessThan(POSITION_TOLERANCE);
     expect(solved.wrist.distanceTo(wristBind)).toBeLessThan(POSITION_TOLERANCE);

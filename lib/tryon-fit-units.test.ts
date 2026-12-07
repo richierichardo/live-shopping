@@ -26,8 +26,8 @@ describe("fit unit map", () => {
       "renderer units per bind unit, from shoulder placement",
       "renderer units after group.scale",
     ]);
-    expect(WRIST_ANCHOR).toBe("forearm offset tip");
-    expect(CUFF_MESH_USED).toBe(false);
+    expect(WRIST_ANCHOR).toBe("wrist bone");
+    expect(CUFF_MESH_USED).toBe(true);
   });
 
   it("reports the procedural socket offset from the bind bone", () => {
@@ -58,7 +58,7 @@ describe("fit unit map", () => {
     expect(compared.solverTarget.length).toBeGreaterThan(0);
     expect(compared.skeleton.length).toBeCloseTo(compared.solverTarget.length, 3);
     expect(compared.effective.length).toBeCloseTo(compared.skeleton.length * compared.effective.groupScale, 6);
-    expect(compared.cuffVerticesUsed).toBe(false);
+    expect(compared.cuffVerticesUsed).toBe(true);
   });
 
   it("documents the live crop, mirror, FOV, and group-scale path", () => {
@@ -82,20 +82,27 @@ describe("fit unit map", () => {
     const sleeve = measured.sleeveLBox;
     expect(sleeve).not.toBeNull();
     expect(sleeve!.size.x + sleeve!.size.y + sleeve!.size.z).toBeGreaterThan(0.2);
-    expect(measured.wristAnchor).toBe("forearm offset tip");
-    // Plan 02 evidence: bind units, not screen px.
+    expect(measured.wristAnchor).toBe("wrist bone");
+    expect(measured.hasWristBone).toBe(true);
+    // Bind units, not screen px. Shoulder bones stay fixed; torso mesh widened in 3B.
     expect(measured.whole.size.y).toBeGreaterThan(measured.torsoBox!.size.y);
     expect(measured.shoulderWidth).toBeCloseTo(0.74, 2);
+    // Profile radii are half-widths; 3B chest radius 0.49 → span ~> 0.95 (was ~0.86).
+    expect(measured.torsoBox!.size.x).toBeGreaterThan(0.9);
+    expect(measured.torsoBox!.size.z).toBeGreaterThan(0.38);
   });
 
   it("checks whether the GLB sleeve surface moves when arm ratios change", async () => {
     const measured = await measureGlbSleeveFollowsForearm(fileURLToPath(GLB), 1.2, 1.2);
     expect(measured.tipDeltaForearm).toBeGreaterThan(0.02);
     expect(measured.elbowDeltaUpper).toBeGreaterThan(0.02);
-    expect(measured.wristAnchor).toBe("forearm offset tip");
-    expect(measured.cuffVerticesUsed).toBe(false);
-    expect(measured.sleeveFollowsForearmTip).toBe(false);
-    expect(measured.sleeveDeltaForearm).toBe(0);
+    expect(measured.wristAnchor).toBe("wrist bone");
+    expect(measured.cuffVerticesUsed).toBe(true);
+    expect(measured.sleeveFollowsForearmTip).toBe(true);
+    expect(measured.cuffDeltaForearm).toBeGreaterThan(0.02);
+    // Design offset: cuff ring radius ~0.09; centroid stays near the wrist bone tip.
+    expect(measured.cuffToWristBind!).toBeLessThan(0.12);
+    expect(measured.cuffToWristForearmScaled!).toBeLessThan(0.12);
     expect(measured.sleeveFollowsUpperLength).toBe(true);
     expect(measured.sleeveDeltaUpper).toBeGreaterThan(0.02);
   });

@@ -10,15 +10,13 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Product intent and current milestone
 The product goal is a local live virtual try-on where a garment follows the user and visually covers the original clothing within supported conditions.
 
-Current milestone: Phase 2A–2B partial. Arm length uses shoulder width. Chain-reach labels (`reachable` / `too_far` / `too_close`) project out-of-range wrists onto L1+L2 without changing locked segment lengths or opening rotation limits (2.4 / 2.2). Segment length gap is a quality metric only. The garment mesh stays a diagnostic. Sleeve and cuff mesh are not started (3A blocker).
-
-Phase 1 instrumentation remains in the tree. Orientation and the 2A–2B arm target were added after explicit requests. Phase 1 QA review is still open. A passing test or build does not verify visual quality or device performance. The INBook webcam is unverified.
+Current milestone: Phase 3A–3B partial (on top of 2A–2B). Arm length uses shoulder width. Chain-reach labels project out-of-range wrists onto L1+L2 without opening rotation limits (2.4 / 2.2). Rig includes `wrist.L`/`wrist.R`; distal sleeve skin follows the wrist bone so cuff mesh tracks forearm length. Torso bake profile is wider/deeper for frontal volume; live size still driven by placement `groupScale` (not a global-scale hack). Phase 4 coverage/occlusion is not claimed. Phase 1 QA review is still open. The INBook webcam is unverified.
 
 | Phase | Work | Done when |
 |---|---|---|
 | 1 — Latency and metrics · in tree | Correct timestamps and pose age, measure inference–filter–solver–render, separate inference and render schedules, reduce stacked smoothing, bound hold and recovery | Regression tests pass; response and jitter are compared before and after on the same input; any device benchmark that was not run is marked unverified |
-| 2 — Orientation and arm target · partial | Perspective torso placement, shoulder-referenced arm length, and L1+L2 chain-reach classification with projected out-of-range wrists on the locked length | Shoulder anchors stay aligned; elbow and wrist error on the frozen clip is reported against the torso baseline; rotation limits stay closed; cuff/mesh coverage remains Phase 3 |
-| 3 — 3D garment fitting | Clean up torso, shoulders, armpits, skin weights, sleeve length, and cuff placement | A plain garment follows the skeleton; seams stay connected; cuffs meet the wrists; volume looks plausible |
+| 2 — Orientation and arm target · partial | Perspective torso placement, shoulder-referenced arm length, and L1+L2 chain-reach classification with projected out-of-range wrists on the locked length | Shoulder anchors stay aligned; elbow and wrist error on the frozen clip is reported against the torso baseline; rotation limits stay closed |
+| 3 — 3D garment fitting · partial | Wrist bones + cuff skinning; wider/deeper torso profile; armpit shoulder blend | Cuff mesh follows wrist bone under supported length ratios; torso+sleeve stay connected; hem changes do not move skeleton anchors; coverage of original clothing remains Phase 4 |
 | 4 — Coverage and occlusion | Cover original clothing in supported conditions; place the head, hands, and a phone in front or behind correctly | No large layering error on the test scenarios; the limit of original-clothing replacement is stated |
 | 5 — Look and demo readiness | Product texture, material, lighting, device testing, and garment selection | The demo is stable on the target device and every usage limit is recorded |
 
@@ -108,4 +106,4 @@ Summarize:
 6. Milestone status: complete, partial, or blocked, supported by evidence.
 Keep the product description honest: live 3D garment preview. Size accuracy, realistic cloth fit, complete original-clothing removal, and full rotation support each require separate evidence.
 
-The end target remains a virtual garment that looks worn and covers the original clothing in supported conditions. Phase 1 QA review is still open. Orientation and the 2A–2B arm target are in the tree and partial. Garment fitting past the wrist-skeleton anchor, coverage, and the demo look still follow. The wrist anchor is the forearm tip, not a cuff vertex.
+The end target remains a virtual garment that looks worn and covers the original clothing in supported conditions. Phase 1 QA review is still open. Orientation and 2A–2B are partial. Phase 3A–3B are partial: cuff mesh tracks the wrist bone; torso volume improved in bind units; original-clothing coverage and occlusion remain Phase 4. The wrist anchor is the `wrist.*` bone (cuff vertices measured against it after runtime rebind).

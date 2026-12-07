@@ -327,9 +327,11 @@ const MODEL_DEBUG_BONES = [
   "shoulder.L",
   "upper_arm.L",
   "forearm.L",
+  "wrist.L",
   "shoulder.R",
   "upper_arm.R",
   "forearm.R",
+  "wrist.R",
 ] as const;
 
 export async function createGarment3DRenderer(
@@ -503,15 +505,15 @@ export async function createGarment3DRenderer(
     for (const name of MODEL_DEBUG_BONES) {
       const bone = garment.bones.get(name);
       if (!bone) continue;
+      if ((name === "wrist.L" || name === "wrist.R") && wristsReady) {
+        const side = name === "wrist.L" ? "L" : "R";
+        const screen = projectWorldToStage(camera, toVec3(wristWorld[side]), width, height);
+        next.push({ x: screen.x, y: screen.y, label: name, kind: "model" });
+        continue;
+      }
       bone.getWorldPosition(_jointWorld);
       const screen = projectWorldToStage(camera, toVec3(_jointWorld), width, height);
       next.push({ x: screen.x, y: screen.y, label: name, kind: "model" });
-    }
-    if (wristsReady) {
-      for (const side of ["L", "R"] as const) {
-        const screen = projectWorldToStage(camera, toVec3(wristWorld[side]), width, height);
-        next.push({ x: screen.x, y: screen.y, label: `wrist.${side}`, kind: "model" });
-      }
     }
     modelJoints = next;
   };
@@ -594,26 +596,14 @@ export async function createGarment3DRenderer(
   const rootLocal = (boneName: (typeof GARMENT_RIG.bones)[number]) =>
     toVec3(garment.root.worldToLocal(garment.bones.get(boneName)!.getWorldPosition(new THREE.Vector3())));
 
-  const forearmRestTip = (side: "L" | "R") => {
-    const upper = garment.bones.get(`upper_arm.${side}`)!;
-    const forearm = garment.bones.get(`forearm.${side}`)!;
-    const dirParent = forearm.position.clone();
-    const len = Math.max(dirParent.length(), 0.2);
-    const elbowWorld = forearm.getWorldPosition(new THREE.Vector3());
-    const worldDir = dirParent.normalize();
-    worldDir.transformDirection(upper.matrixWorld);
-    const tip = elbowWorld.add(worldDir.multiplyScalar(len));
-    return toVec3(garment.root.worldToLocal(tip));
-  };
-
   const hemY = assetAnchors?.hemY ?? -0.52;
   const modelAnchors = buildModelAnchors({
     shoulderL: rootLocal("shoulder.L"),
     shoulderR: rootLocal("shoulder.R"),
     elbowL: rootLocal("forearm.L"),
     elbowR: rootLocal("forearm.R"),
-    wristL: forearmRestTip("L"),
-    wristR: forearmRestTip("R"),
+    wristL: rootLocal("wrist.L"),
+    wristR: rootLocal("wrist.R"),
     pelvis: rootLocal("pelvis"),
     neck: rootLocal("neck"),
     hemY,

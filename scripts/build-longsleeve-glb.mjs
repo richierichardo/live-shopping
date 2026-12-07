@@ -42,8 +42,8 @@ const outPath = join(__dirname, "..", "public", "models", "longsleeve-racing.glb
 
 const BONE_NAMES = [
   "root", "pelvis", "spine", "chest", "neck",
-  "shoulder.L", "upper_arm.L", "forearm.L",
-  "shoulder.R", "upper_arm.R", "forearm.R",
+  "shoulder.L", "upper_arm.L", "forearm.L", "wrist.L",
+  "shoulder.R", "upper_arm.R", "forearm.R", "wrist.R",
 ];
 
 function makeBone(name, parent, position, bones) {
@@ -69,11 +69,13 @@ function createSkeleton(root) {
 
   const leftShoulder = makeBone("shoulder.L", chest, new THREE.Vector3(-0.37, 0.16, 0), bones);
   const leftUpperArm = makeBone("upper_arm.L", leftShoulder, new THREE.Vector3(-0.05, -0.035, 0), bones);
-  makeBone("forearm.L", leftUpperArm, new THREE.Vector3(-0.22, -0.32, 0.01), bones);
+  const leftForearm = makeBone("forearm.L", leftUpperArm, new THREE.Vector3(-0.22, -0.32, 0.01), bones);
+  makeBone("wrist.L", leftForearm, new THREE.Vector3(-0.22, -0.32, 0.01), bones);
 
   const rightShoulder = makeBone("shoulder.R", chest, new THREE.Vector3(0.37, 0.16, 0), bones);
   const rightUpperArm = makeBone("upper_arm.R", rightShoulder, new THREE.Vector3(0.05, -0.035, 0), bones);
-  makeBone("forearm.R", rightUpperArm, new THREE.Vector3(0.22, -0.32, 0.01), bones);
+  const rightForearm = makeBone("forearm.R", rightUpperArm, new THREE.Vector3(0.22, -0.32, 0.01), bones);
+  makeBone("wrist.R", rightForearm, new THREE.Vector3(0.22, -0.32, 0.01), bones);
 
   const index = new Map(BONE_NAMES.map((name, i) => [name, i]));
   const skeleton = new THREE.Skeleton(BONE_NAMES.map((name) => bones.get(name)));
@@ -99,10 +101,10 @@ function torsoVertexSkin(x, y, index) {
   const base = skinForTorsoY(y, index);
   if (y < 0.2 || y > 0.5) return base;
   const absX = Math.abs(x);
-  if (absX < 0.2) return base;
+  if (absX < 0.22) return base;
   const chest = index.get("chest");
   const shoulder = index.get(x < 0 ? "shoulder.L" : "shoulder.R");
-  return setSkin(chest, shoulder, THREE.MathUtils.smoothstep(absX, 0.2, 0.38));
+  return setSkin(chest, shoulder, THREE.MathUtils.smoothstep(absX, 0.22, 0.48));
 }
 
 function sleeveSkin(t, side, index) {
@@ -110,11 +112,12 @@ function sleeveSkin(t, side, index) {
   const shoulder = index.get(`shoulder.${side}`);
   const upper = index.get(`upper_arm.${side}`);
   const forearm = index.get(`forearm.${side}`);
+  const wrist = index.get(`wrist.${side}`);
   if (t < 0.16) return setSkin(chest, shoulder, THREE.MathUtils.smoothstep(t, 0, 0.16));
   if (t < 0.34) return setSkin(shoulder, upper, THREE.MathUtils.smoothstep(t, 0.16, 0.34));
   if (t < 0.46) return setSkin(upper);
   if (t < 0.74) return setSkin(upper, forearm, THREE.MathUtils.smoothstep(t, 0.46, 0.74));
-  return setSkin(forearm);
+  return setSkin(forearm, wrist, THREE.MathUtils.smoothstep(t, 0.74, 1));
 }
 
 function geometryFromRings(rings, ringSegments) {
@@ -170,20 +173,21 @@ function lerpProfile(profile, steps) {
 }
 
 function makeTorsoGeometry(index) {
+  // 3B: wider/deeper torso volume; skeleton sockets stay fixed.
   const profile = [
-    { y: -0.59, width: 0.37, depth: 0.12 },
-    { y: -0.52, width: 0.385, depth: 0.125 },
-    { y: -0.48, width: 0.39, depth: 0.13 },
-    { y: -0.36, width: 0.385, depth: 0.132 },
-    { y: -0.24, width: 0.38, depth: 0.135 },
-    { y: -0.1, width: 0.385, depth: 0.14 },
-    { y: 0.02, width: 0.39, depth: 0.145 },
-    { y: 0.14, width: 0.41, depth: 0.152 },
-    { y: 0.27, width: 0.43, depth: 0.175 },
-    { y: 0.36, width: 0.42, depth: 0.17 },
-    { y: 0.43, width: 0.41, depth: 0.15 },
-    { y: 0.48, width: 0.37, depth: 0.14 },
-    { y: 0.51, width: 0.34, depth: 0.13 },
+    { y: -0.59, width: 0.42, depth: 0.145 },
+    { y: -0.52, width: 0.435, depth: 0.15 },
+    { y: -0.48, width: 0.44, depth: 0.155 },
+    { y: -0.36, width: 0.435, depth: 0.16 },
+    { y: -0.24, width: 0.43, depth: 0.165 },
+    { y: -0.1, width: 0.435, depth: 0.17 },
+    { y: 0.02, width: 0.445, depth: 0.175 },
+    { y: 0.14, width: 0.465, depth: 0.185 },
+    { y: 0.27, width: 0.49, depth: 0.21 },
+    { y: 0.36, width: 0.475, depth: 0.2 },
+    { y: 0.43, width: 0.46, depth: 0.18 },
+    { y: 0.48, width: 0.42, depth: 0.165 },
+    { y: 0.51, width: 0.38, depth: 0.15 },
   ];
   const up = new THREE.Vector3(0, 1, 0);
   const rings = lerpProfile(profile, 28).map((item) => ({

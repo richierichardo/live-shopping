@@ -6,7 +6,7 @@ Data produk serta stok masih mock. Keranjang dan order demo disimpan di `localSt
 
 ## Status dan bukti pemeriksaan
 
-**Milestone saat ini: Fase 2A–2B parsial.** Infrastruktur latensi, filter, dan orientasi tetap ada. Rasio lengan memakai lebar bahu. Label jangkauan memakai rantai L1+L2 (`reachable` / `too_far` / `too_close`); target di luar jangkauan diproyeksikan ke batas valid tanpa mengubah panjang ruas terkunci dan tanpa membuka batas rotasi. Gap panjang satu ruas adalah metrik kualitas, bukan label `too_far`. Ujung yang diukur adalah ujung offset lengan bawah, bukan vertex cuff. Coverage torso/cuff belum (blocker 3A/3B). Review QA Fase 1 belum dinyatakan lulus. Webcam INBook belum terverifikasi.
+**Milestone saat ini: Fase 3A–3B parsial** (di atas 2A–2B). Rasio lengan memakai lebar bahu; jangkauan L1+L2 dengan proyeksi; limit rotasi 2,4 / 2,2. Rig memuat bone `wrist.L`/`wrist.R` dan skin cuff mengikuti panjang forearm. Profil torso GLB lebih lebar/dalam; ukuran on-screen tetap dari `groupScale` placement (bukan bump skala global). Coverage/occlusion baju asli = Fase 4, belum diklaim. Review QA Fase 1 belum lulus. Webcam INBook belum terverifikasi.
 
 Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`), 7 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak:
 
@@ -17,16 +17,17 @@ Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`)
 
 Kelas jangkauan rantai pada 696 sisi: 225 `too_far`, 455 `reachable`, 15 `clamped`, 1 `low_confidence` (`too_close` 0 pada klip ini). Batas rotasi tetap 2,4 dan 2,2 radian. Bahu/siku residual 2A tidak berubah; pergelangan bergeser sedikit karena proyeksi. Jam replay memakai waktu media, jadi milidetik solver pada replay itu bukan waktu perangkat. Angka ini bukan hasil webcam INBook.
 
-Pemeriksaan pada working tree **7 Desember 2026**, setelah Fase 2B Fix 03–04:
+Pemeriksaan pada working tree **7 Desember 2026**, setelah Fase 3A–3B:
 
 | Pemeriksaan | Hasil | Batas bukti |
 | --- | --- | --- |
 | `npm test` | Lulus: 19 berkas, 207/207 tes | Bukan pengukuran FPS perangkat / INBook |
 | `npm run typecheck` | Lulus | Konsistensi tipe |
 | `npm run build` | Lulus | Build produksi; bukan validasi visual |
-| Perbandingan filter sebelum/sesudah | Teruji sintetis di `lib/tryon-filter.test.ts` dan `lib/tryon-filter-baseline.ts` | Pin bone-still diperbarui setelah proyeksi jangkauan 2B; keputusan direct < baseline tetap |
-| Visual GLB `VID_20261204` | Cuplikan agent pada fixture + asset `glb` di `plan/p04-*.png` | Mesin agent, bukan webcam INBook |
-| Review QA Fase 1 | Belum direview | Plan 2B fix diotorisasi secara eksplisit; bukan bukti lulus QA |
+| Cuff mesh vs wrist bone | Teruji sintetis pada GLB + rebind runtime (`measureGlbSleeveFollowsForearm`) | Bukan bukti fotorealistis / ukuran cm |
+| Torso width/depth bind | Diperlebar di bake script; bahu bone tetap ~0,74 | `groupScale` live tetap volatil |
+| Visual GLB live | Cuplikan 3A terhambat jika jendela browser agent tersembunyi; bukti 2B di `plan/p04-*.png` | Folder `plan/` di-gitignore |
+| Review QA Fase 1 | Belum direview | Bukan bukti lulus QA |
 
 Contoh angka fixture filter pada interval 0,016 detik: simpangan baku posisi diam turun dari **0,548 menjadi 0,352 px**, dan error 50 ms setelah gerakan cepat turun dari **71,893 menjadi 12,314 px**. Gerakan lambat memiliki waktu respons 63% yang meningkat dari **72 menjadi 88 ms**; perbaikan ini memiliki tradeoff, bukan percepatan semua gerakan. Angka lengkap untuk beberapa pola dan delta waktu ada di modul baseline tersebut.
 

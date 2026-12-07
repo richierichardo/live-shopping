@@ -4,8 +4,8 @@
  * Spaces used here:
  * - Targets are garment-root local (+Y up, +Z forward), the same space as root.worldToLocal.
  * - Upper-arm rest is the bind forearm.position (the outgoing upper segment).
- * - Forearm rest is that bind vector in forearm local space: the outgoing wrist offset.
- *   There is no skinned wrist bone; the tip is this offset, not a new skin index.
+ * - Forearm rest is the wrist bone local offset (or the legacy virtual tip equal to upperRest).
+ *   When wrist.L/R exist, applyArmLengths writes forearm length onto that bone.
  * - Length is the root-local distance after ancestor bone transforms. bone.scale stays
  *   (1, 1, 1), so a parent scale cannot multiply the forearm a second time.
  *   The garment group's screen scale is outside this length.
@@ -121,10 +121,29 @@ export function resetArmSolverMemory(memory: ArmSolverMemory) {
   memory.hasForearm = false;
 }
 
+/** Wrist bone child of a forearm, if the rig includes one. */
+export function findWristBone(forearm: THREE.Bone): THREE.Bone | null {
+  for (const child of forearm.children) {
+    if (child instanceof THREE.Bone && /^wrist\.[LR]$/.test(child.name)) return child;
+  }
+  return null;
+}
+
 /** Read bind lengths before any pose overwrites the bone positions. */
 export function captureArmLengthBind(forearm: THREE.Bone): ArmLengthBind {
   const upperRest = forearm.position.clone();
   const upperLength = Math.max(upperRest.length(), 1e-4);
+  const wrist = findWristBone(forearm);
+  if (wrist) {
+    const forearmRest = wrist.position.clone();
+    return {
+      upperRest,
+      forearmRest,
+      upperLength,
+      forearmLength: Math.max(forearmRest.length(), 1e-4),
+    };
+  }
+  // Legacy: no wrist bone — tip was the forearm outgoing offset equal to the upper rest.
   return {
     upperRest,
     forearmRest: upperRest.clone(),
@@ -134,7 +153,7 @@ export function captureArmLengthBind(forearm: THREE.Bone): ArmLengthBind {
 }
 
 /**
- * Set the upper length on the elbow offset and keep the forearm length on the wrist offset.
+ * Set the upper length on the elbow offset and the forearm length on the wrist bone (or virtual tip).
  * Parent scale is forced back to 1 so it cannot stack onto the child.
  */
 export function applyArmLengths(forearm: THREE.Bone, bind: ArmLengthBind, upperRatio: number, forearmRatio: number) {
@@ -143,6 +162,11 @@ export function applyArmLengths(forearm: THREE.Bone, bind: ArmLengthBind, upperR
   const upperLength = bind.upperLength * upperRatio;
   const forearmLength = bind.forearmLength * forearmRatio;
   forearm.position.copy(bind.upperRest).normalize().multiplyScalar(upperLength);
+  const wrist = findWristBone(forearm);
+  if (wrist) {
+    wrist.scale.set(1, 1, 1);
+    wrist.position.copy(bind.forearmRest).normalize().multiplyScalar(forearmLength);
+  }
   return { upperLength, forearmLength };
 }
 
@@ -341,8 +365,12 @@ export function solveArmChain(input: {
   chain.root.updateMatrixWorld(true);
   const upperAfter = chain.root.worldToLocal(chain.upper.getWorldPosition(new THREE.Vector3()));
   const elbow = chain.root.worldToLocal(chain.forearm.getWorldPosition(new THREE.Vector3()));
-  const wristLocal = bind.forearmRest.clone().normalize().multiplyScalar(lengths.forearmLength);
-  const wrist = chain.root.worldToLocal(chain.forearm.localToWorld(wristLocal));
+  const wristBone = findWristBone(chain.forearm);
+  const wrist = wristBone
+    ? chain.root.worldToLocal(wristBone.getWorldPosition(new THREE.Vector3()))
+    : chain.root.worldToLocal(
+      chain.forearm.localToWorld(bind.forearmRest.clone().normalize().multiplyScalar(lengths.forearmLength)),
+    );
   const upperClass = classifySegmentAim({ solved: input.solveUpper, clamped: upperClamped });
   const forearmClass = classifySegmentAim({ solved: input.solveForearm, clamped: forearmClamped });
   const sideClass = !input.solveUpper && !input.solveForearm
