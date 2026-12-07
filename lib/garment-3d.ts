@@ -17,6 +17,7 @@ import {
   residualsFromScreenJoints,
   solveArmChain,
   type ArmSolverMemory,
+  type TargetClass,
 } from "./arm-solver";
 import { LIVE_QUATERNION_TAU } from "./tryon-filter-baseline";
 import { buildModelAnchors, computeAnchorFit, type AnchorResidual, type ModelAnchorPoints } from "./tryon-anchors";
@@ -75,6 +76,13 @@ export type GarmentDebugFrame = {
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
   torsoProjection: TorsoProjectionDiagnostic | null;
+  armTargets: {
+    left: TargetClass;
+    right: TargetClass;
+    clampRadians: number;
+    endpointError: number;
+    directionError: number;
+  };
 };
 
 export type ScreenPoint = { x: number; y: number; visibility?: number };
@@ -393,6 +401,13 @@ export async function createGarment3DRenderer(
   let modelJoints: DebugScreenJoint[] = [];
   let anchorResiduals: AnchorResidual[] = [];
   let segmentLengths = emptySegmentLengths();
+  let armTargets: GarmentDebugFrame["armTargets"] = {
+    left: "low_confidence",
+    right: "low_confidence",
+    clampRadians: 0,
+    endpointError: 0,
+    directionError: 0,
+  };
   const armMemory: Record<"L" | "R", ArmSolverMemory> = {
     L: createArmSolverMemory(),
     R: createArmSolverMemory(),
@@ -811,10 +826,25 @@ export async function createGarment3DRenderer(
       wristWorld[side].copy(garment.root.localToWorld(solved.wrist.clone()));
       return solved;
     };
+    const armReport = (solved: ReturnType<typeof solveArmChain>) => ({
+      side: solved.sideClass,
+      clamp: Math.max(solved.upperClampRad, solved.forearmClampRad),
+      endpoint: Math.max(solved.upperEndpoint, solved.forearmEndpoint),
+      direction: Math.max(solved.upperDirection, solved.forearmDirection),
+    });
 
     const solverStarted = performance.now();
     const leftSolved = solveSide("L", leftArm, pose.leftShoulder.visibility ?? 1, pose.leftElbow.visibility ?? 1, pose.leftWrist.visibility ?? 1);
     const rightSolved = solveSide("R", rightArm, pose.rightShoulder.visibility ?? 1, pose.rightElbow.visibility ?? 1, pose.rightWrist.visibility ?? 1);
+    const leftReport = armReport(leftSolved);
+    const rightReport = armReport(rightSolved);
+    armTargets = {
+      left: leftReport.side,
+      right: rightReport.side,
+      clampRadians: Math.max(leftReport.clamp, rightReport.clamp),
+      endpointError: Math.max(leftReport.endpoint, rightReport.endpoint),
+      directionError: Math.max(leftReport.direction, rightReport.direction),
+    };
     lastSolverMs = measureStageMs(solverStarted, performance.now());
     solverRan = true;
     wristsReady = true;
@@ -870,6 +900,7 @@ export async function createGarment3DRenderer(
         },
         cameraProjection: PERSPECTIVE_CAMERA_LABEL,
         torsoProjection: torsoProjection ? { ...torsoProjection } : null,
+        armTargets: { ...armTargets },
       };
     },
     setSkeletonOnly(enabled: boolean) {

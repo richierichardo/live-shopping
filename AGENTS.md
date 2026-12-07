@@ -10,14 +10,14 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Product intent and current milestone
 The product goal is a local live virtual try-on where a garment follows the user and visually covers the original clothing within supported conditions.
 
-Current milestone: Phase 1 only — latency, clocks, and metrics. The existing garment mesh stays available as a diagnostic, not as the next feature.
+Current milestone: Phase 2A–2B partial. Arm length uses shoulder width. Each arm target is classified without changing the locked length or the rotation limits. The garment mesh stays a diagnostic. Sleeve and cuff mesh are not started.
 
-Work Phase 1 only right now. Keep the available garment as a diagnostic tool. After implementation and checks, report the evidence and its pass status for QA review. Phase 2 starts only after the Phase 1 result is reviewed. Apply the same order through Phase 5. A passing test or build does not by itself verify visual quality or device performance.
+Phase 1 instrumentation remains in the tree. Orientation and the 2A–2B arm target were added after explicit requests. Phase 1 QA review is still open. A passing test or build does not verify visual quality or device performance. The INBook webcam is unverified.
 
 | Phase | Work | Done when |
 |---|---|---|
-| 1 — Latency and metrics · ACTIVE | Correct timestamps and pose age, measure inference–filter–solver–render, separate inference and render schedules, reduce stacked smoothing, bound hold and recovery | Regression tests pass; response and jitter are compared before and after on the same input; any device benchmark that was not run is marked unverified |
-| 2 — Orientation and projection | Calibrate perspective against the webcam, correct torso rotation and scale on a small turn | Shoulder anchors stay aligned and the body/garment does not shrink incorrectly across the tested angle range |
+| 1 — Latency and metrics · in tree | Correct timestamps and pose age, measure inference–filter–solver–render, separate inference and render schedules, reduce stacked smoothing, bound hold and recovery | Regression tests pass; response and jitter are compared before and after on the same input; any device benchmark that was not run is marked unverified |
+| 2 — Orientation and arm target · partial | Perspective torso placement, shoulder-referenced arm length, and a classified arm target on the locked length | Shoulder anchors stay aligned; elbow and wrist error on the frozen clip is reported against the torso baseline; rotation limits stay closed |
 | 3 — 3D garment fitting | Clean up torso, shoulders, armpits, skin weights, sleeve length, and cuff placement | A plain garment follows the skeleton; seams stay connected; cuffs meet the wrists; volume looks plausible |
 | 4 — Coverage and occlusion | Cover original clothing in supported conditions; place the head, hands, and a phone in front or behind correctly | No large layering error on the test scenarios; the limit of original-clothing replacement is stated |
 | 5 — Look and demo readiness | Product texture, material, lighting, device testing, and garment selection | The demo is stable on the target device and every usage limit is recorded |
@@ -108,4 +108,4 @@ Summarize:
 6. Milestone status: complete, partial, or blocked, supported by evidence.
 Keep the product description honest: live 3D garment preview. Size accuracy, realistic cloth fit, complete original-clothing removal, and full rotation support each require separate evidence.
 
-The end target remains a virtual garment that looks worn and covers the original clothing in supported conditions. Finish Phase 1 and its QA review before Phase 2 (camera calibration and torso orientation), then garment fitting, coverage and occlusion, then demo look.
+The end target remains a virtual garment that looks worn and covers the original clothing in supported conditions. Phase 1 QA review is still open. Orientation and the 2A–2B arm target are in the tree and partial. Garment fitting past the wrist-skeleton anchor, coverage, and the demo look still follow. The wrist anchor is the forearm tip, not a cuff vertex.

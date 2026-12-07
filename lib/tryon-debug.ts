@@ -160,6 +160,8 @@ export type TryOnDebugSnapshot = {
   shoulderRatio: number;
   torsoRatio: number;
   upperArmRatio: number;
+  calibrationLabel: string;
+  armTargetLabel: string;
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
   torsoProjection: TorsoProjectionDiagnostic | null;
@@ -218,6 +220,8 @@ export function emptyDebugSnapshot(partial?: Partial<TryOnDebugSnapshot>): TryOn
     shoulderRatio: 1,
     torsoRatio: 1,
     upperArmRatio: 1,
+    calibrationLabel: "reset",
+    armTargetLabel: "—",
     segmentLengths: {
       upperL: { target: 0, actual: 0 },
       upperR: { target: 0, actual: 0 },
@@ -322,6 +326,8 @@ export type TryOnDebugMeterState = {
   shoulderRatio: number;
   torsoRatio: number;
   upperArmRatio: number;
+  calibrationLabel: string;
+  armTargetLabel: string;
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
   torsoProjection: TorsoProjectionDiagnostic | null;
@@ -362,6 +368,8 @@ export function createTryOnDebugMeter(): TryOnDebugMeterState {
     shoulderRatio: 1,
     torsoRatio: 1,
     upperArmRatio: 1,
+    calibrationLabel: "reset",
+    armTargetLabel: "—",
     segmentLengths: {
       upperL: { target: 0, actual: 0 },
       upperR: { target: 0, actual: 0 },
@@ -419,6 +427,8 @@ export function snapshotFromMeter(meter: TryOnDebugMeterState, now = performance
     shoulderRatio: meter.shoulderRatio,
     torsoRatio: meter.torsoRatio,
     upperArmRatio: meter.upperArmRatio,
+    calibrationLabel: meter.calibrationLabel,
+    armTargetLabel: meter.armTargetLabel,
     segmentLengths: {
       upperL: { ...meter.segmentLengths.upperL },
       upperR: { ...meter.segmentLengths.upperR },

@@ -24,10 +24,12 @@ function sample(at: number, upper = 0.25): ProportionSample {
     shoulderPx: 120,
     torsoPx: 160,
     torsoWorld: 0.5,
+    shoulderWorld: 0.4,
     upperWorldL: upper,
     upperWorldR: upper,
     forearmWorldL: 0.22,
     forearmWorldR: 0.22,
+    rejects: [],
     hipWidthPx: 90,
   };
 }

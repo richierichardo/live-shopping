@@ -6,9 +6,9 @@ import { cloneGarmentPose, type Garment3DRenderer, type GarmentPose, type PoseUp
 import { resolveTryOnAsset, type TryOnResolved } from "@/lib/tryon-asset";
 import { confidenceToOpacity } from "@/lib/tryon-body";
 import {
-  CALIBRATION_SHOULDER_VIS,
   createProportionCalibrator,
-  worldLength,
+  formatCalibrationStatus,
+  proportionSampleFromPose,
   type ProportionRatios,
   type ProportionSample,
   IDENTITY_RATIOS,
@@ -25,6 +25,7 @@ import {
 } from "@/lib/tryon-track";
 import { createLandmarkFilter, resetLandmarkFilter, smoothAcceptedPose, type LandmarkFilter } from "@/lib/tryon-filter";
 import { filterLayerResiduals } from "@/lib/arm-solver";
+import { formatArmTargetLabel } from "@/lib/tryon-fit-target";
 import { closePoseResources, MAIN_THREAD_INFERENCE_PATH, routeAfterWorkerAttempt } from "@/lib/tryon-pose-route";
 import { createPoseWorker } from "@/lib/tryon-pose-worker";
 import { claimDetect, createInferenceSchedule, finishDetect, type ScheduledFrame } from "@/lib/tryon-schedule";
@@ -152,6 +153,7 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
   const landmarkFilterRef = useRef<LandmarkFilter>(createLandmarkFilter());
   const lastRenderAtRef = useRef(0);
   const pendingCalibrationRef = useRef<ProportionSample | null>(null);
+  const pendingCalibrationRejectRef = useRef<string[] | null>(null);
   const showPoseOverlayRef = useRef(showPoseOverlay);
   const debugPanelOpenRef = useRef(debugPanelOpen);
   const skeletonOnlyRef = useRef(skeletonOnly);
@@ -619,7 +621,10 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     });
     const debugFrame = renderer.getDebugFrame();
     meter.renderMs.push(debugFrame.lastRenderMs);
-    if (debugFrame.solverRan) meter.solverMs.push(debugFrame.lastSolverMs);
+    if (debugFrame.solverRan) {
+      meter.solverMs.push(debugFrame.lastSolverMs);
+      meter.armTargetLabel = formatArmTargetLabel(debugFrame.armTargets);
+    }
     meter.renderFps.mark(now);
     meter.appliedFrameId = appliedFrameIdRef.current;
     meter.hideReason = debugFrame.hideReason === "none" && !smoothedPoseRef.current
@@ -638,8 +643,15 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     }
     if (acceptsCalibrationSample(meter.hideReason) && pendingCalibrationRef.current) {
       calibratorRef.current.push(pendingCalibrationRef.current);
+    } else if (acceptsCalibrationSample(meter.hideReason) && pendingCalibrationRejectRef.current?.length) {
+      calibratorRef.current.noteReject(pendingCalibrationRejectRef.current);
     }
     pendingCalibrationRef.current = null;
+    pendingCalibrationRejectRef.current = null;
+    const calibrationAnchors = renderer.getDebugFrame().modelAnchors;
+    if (calibrationAnchors) {
+      meter.calibrationLabel = formatCalibrationStatus(calibratorRef.current.status(calibrationAnchors, now));
+    }
     meter.modelJoints = debugFrame.modelJoints;
     meter.assetSource = debugFrame.asset.source;
     meter.assetFallbackReason = debugFrame.asset.fallbackReason;
@@ -686,34 +698,14 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     let rawPose: GarmentPose | null = null;
     let head: HeadPoints | null = null;
     let calibrationSample: ProportionSample | null = null;
+    pendingCalibrationRejectRef.current = null;
     if (landmarks && world && landmarks.length > 24 && world.length > 24) {
       const mapped = mapPose(landmarks, world, bounds.width, bounds.height, video);
       rawPose = mapped.pose;
       head = mapped.head;
-      const shoulderVis = Math.min(rawPose.leftShoulder.visibility ?? 0, rawPose.rightShoulder.visibility ?? 0);
-      const shoulderPx = Math.hypot(rawPose.rightShoulder.x - rawPose.leftShoulder.x, rawPose.rightShoulder.y - rawPose.leftShoulder.y);
-      const torsoPx = Math.hypot(
-        (rawPose.leftShoulder.x + rawPose.rightShoulder.x) * 0.5 - (rawPose.leftHip.x + rawPose.rightHip.x) * 0.5,
-        (rawPose.leftShoulder.y + rawPose.rightShoulder.y) * 0.5 - (rawPose.leftHip.y + rawPose.rightHip.y) * 0.5,
-      );
-      if (
-        shoulderVis >= CALIBRATION_SHOULDER_VIS
-        && rawPose.leftShoulder.x < rawPose.rightShoulder.x
-        && (rawPose.leftHip.visibility ?? 0) >= 0.35
-        && (rawPose.rightHip.visibility ?? 0) >= 0.35
-      ) {
-        calibrationSample = {
-          at: now,
-          shoulderPx,
-          torsoPx,
-          torsoWorld: worldLength(rawPose.world.leftShoulder, rawPose.world.leftHip),
-          upperWorldL: worldLength(rawPose.world.leftShoulder, rawPose.world.leftElbow),
-          upperWorldR: worldLength(rawPose.world.rightShoulder, rawPose.world.rightElbow),
-          forearmWorldL: worldLength(rawPose.world.leftElbow, rawPose.world.leftWrist),
-          forearmWorldR: worldLength(rawPose.world.rightElbow, rawPose.world.rightWrist),
-          hipWidthPx: Math.abs(rawPose.rightHip.x - rawPose.leftHip.x),
-        };
-      }
+      const built = proportionSampleFromPose(rawPose, now, { segmentGate: true });
+      calibrationSample = built.sample;
+      pendingCalibrationRejectRef.current = built.sample ? null : built.rejects;
     }
     const trackingStarted = performance.now();
     rawPoseRef.current = rawPose ? cloneGarmentPose(rawPose) : null;
@@ -721,6 +713,11 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     pendingCalibrationRef.current = calibrationSample && acceptsFreshCalibration(tracked.state, tracked.reasons)
       ? calibrationSample
       : null;
+    if (!pendingCalibrationRef.current) {
+      pendingCalibrationRejectRef.current = acceptsFreshCalibration(tracked.state, tracked.reasons)
+        ? pendingCalibrationRejectRef.current
+        : null;
+    }
     const modelAnchors = renderer?.getDebugFrame().modelAnchors;
     const ratios = modelAnchors
       ? calibratorRef.current.current(modelAnchors, now)
@@ -1195,6 +1192,9 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
   const resetCalibration = () => {
     calibratorRef.current.reset();
     ratiosRef.current = { ...IDENTITY_RATIOS };
+    debugMeterRef.current.calibrationLabel = "reset";
+    debugMeterRef.current.armTargetLabel = "—";
+    setDebugSnapshot(snapshotFromMeter(debugMeterRef.current));
   };
 
   const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1330,7 +1330,10 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
                 <div><dt>hide</dt><dd>{debugSnapshot.hideReason}</dd></div>
               </dl>
               <p className="tryon-debug-joints">
-                scale S {debugSnapshot.shoulderRatio.toFixed(2)} · T {debugSnapshot.torsoRatio.toFixed(2)} · arm {debugSnapshot.upperArmRatio.toFixed(2)}
+                scale S {debugSnapshot.shoulderRatio.toFixed(2)} · T {debugSnapshot.torsoRatio.toFixed(2)} · arm {debugSnapshot.upperArmRatio.toFixed(2)} · cal {debugSnapshot.calibrationLabel}
+              </p>
+              <p className="tryon-debug-joints">
+                target {debugSnapshot.armTargetLabel}
               </p>
               {debugSnapshot.assetFallbackReason && (
                 <p className="tryon-debug-fallback">fallback: {debugSnapshot.assetFallbackReason}</p>

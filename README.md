@@ -6,7 +6,17 @@ Data produk serta stok masih mock. Keranjang dan order demo disimpan di `localSt
 
 ## Status dan bukti pemeriksaan
 
-**Milestone saat ini: Fase 1 parsial, menunggu review QA; Fase 2 Plan 01–04 teruji sintetis.** Infrastruktur latensi, penjadwalan, filter, dan diagnostik tersedia di kode. Garment tetap tersedia sebagai alat diagnosis. Pengguna mengotorisasi Plan 01–02 untuk baseline, lalu secara eksplisit meminta implementasi Plan 03–04 pada skala/yaw runtime. Ini tidak menyatakan review QA Fase 1 sudah lulus. Plan 05–07 dan pekerjaan fase berikutnya masih menunggu pengerjaan serta review yang sesuai.
+**Milestone saat ini: Fase 2A–2B parsial.** Infrastruktur latensi, filter, dan orientasi tetap ada. Rasio lengan memakai lebar bahu. Setiap target lengan dikelompokkan tanpa mengubah panjang yang sudah dikunci dan tanpa membuka batas rotasi. Ujung yang diukur adalah ujung offset lengan bawah, bukan vertex cuff. Review QA Fase 1 belum dinyatakan lulus. Webcam INBook belum terverifikasi.
+
+Pengukuran `VID_20261204` pada daftar landmark yang sama, 7 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak:
+
+| Kolom | Bahu | Siku | Pergelangan | Cakupan |
+| --- | --- | --- | --- | --- |
+| Baseline torso | median 1,55% | median 16,77% | median 32,51% | 348 dibandingkan |
+| 2A rumus bahu | median 1,55% | median 6,28% | median 14,70% | 348 yang sama, 0 hilang |
+| 2A+2B | sama dengan 2A | sama dengan 2A | sama dengan 2A | 348 yang sama |
+
+Kelas pada 696 sisi: 620 di luar jangkauan, 60 terjangkau, 15 ter-clamp, 1 keyakinan rendah. Batas rotasi tetap 2,4 dan 2,2 radian. Jam replay memakai waktu media, jadi milidetik solver pada replay itu bukan waktu perangkat. Angka ini bukan hasil webcam INBook.
 
 Pemeriksaan pada working tree **25 November 2026**, setelah implementasi Plan 03–04:
 

@@ -17,6 +17,17 @@ import { dtAlpha } from "./tryon-track";
 export const ARM_SOLVER_TAU = 0.08;
 export const UPPER_ARM_LIMIT = 2.4;
 export const FOREARM_LIMIT = 2.2;
+/** Relative gap between the screen-ray length and the locked bone length. */
+export const ARM_REACH_RATIO = 0.08;
+
+export type TargetClass = "reachable" | "out_of_reach" | "clamped" | "low_confidence";
+
+/**
+ * The screen ray supplies direction. Locked length stays put.
+ * MediaPipe world Z is smaller when the joint is closer to the camera.
+ * That Z only moves the existing depth plane. No extra depth is added to shrink pixels.
+ */
+export const ARM_TARGET_RULE = "ray direction, locked length, existing depth plane";
 
 export type ArmSideChain = {
   root: THREE.Object3D;
@@ -48,6 +59,18 @@ export type ArmSolveResult = {
   forearmTarget: number;
   upperActual: number;
   forearmActual: number;
+  upperClass: TargetClass;
+  forearmClass: TargetClass;
+  sideClass: TargetClass;
+  /** Radians removed by the existing rotation limit. Separate from screen residual. */
+  upperClampRad: number;
+  forearmClampRad: number;
+  /** Root-local distance from the actual joint to the ray target. */
+  upperEndpoint: number;
+  forearmEndpoint: number;
+  /** Radians between the solved segment and the ray direction. */
+  upperDirection: number;
+  forearmDirection: number;
 };
 
 export type ScreenJointResidual = {
@@ -111,9 +134,28 @@ export function applyArmLengths(forearm: THREE.Bone, bind: ArmLengthBind, upperR
 
 function clampTowardBind(bind: THREE.Quaternion, target: THREE.Quaternion, limit: number) {
   const angle = bind.angleTo(target);
-  if (angle <= limit) return target;
+  if (angle <= limit) return { quaternion: target, clamped: false, clampRadians: 0 };
   const t = limit / Math.max(angle, 1e-5);
-  return bind.clone().slerp(target, t);
+  return { quaternion: bind.clone().slerp(target, t), clamped: true, clampRadians: angle - limit };
+}
+
+export function classifyArmTarget(input: { solved: boolean; clamped: boolean; rayLength: number; lockedLength: number }): TargetClass {
+  if (!input.solved) return "low_confidence";
+  if (input.clamped) return "clamped";
+  const gap = Math.abs(input.rayLength - input.lockedLength) / Math.max(input.lockedLength, 1e-4);
+  if (gap > ARM_REACH_RATIO) return "out_of_reach";
+  return "reachable";
+}
+
+export function worseTargetClass(left: TargetClass, right: TargetClass): TargetClass {
+  const rank: Record<TargetClass, number> = { clamped: 3, out_of_reach: 2, low_confidence: 1, reachable: 0 };
+  return rank[left] >= rank[right] ? left : right;
+}
+
+function directionError(from: THREE.Vector3, to: THREE.Vector3, ray: THREE.Vector3) {
+  const actual = to.clone().sub(from);
+  if (actual.lengthSq() < 1e-8 || ray.lengthSq() < 1e-8) return 0;
+  return actual.angleTo(ray);
 }
 
 function aimInParent(
@@ -124,13 +166,15 @@ function aimInParent(
   limit: number,
   bindQuat: THREE.Quaternion,
 ) {
-  if (desiredRoot.lengthSq() < 1e-8 || restLocal.lengthSq() < 1e-8) return bindQuat.clone();
+  if (desiredRoot.lengthSq() < 1e-8 || restLocal.lengthSq() < 1e-8) {
+    return { quaternion: bindQuat.clone(), clamped: false, clampRadians: 0 };
+  }
   root.updateMatrixWorld(true);
   const parentWorld = parent.getWorldQuaternion(new THREE.Quaternion());
   const rootWorld = root.getWorldQuaternion(new THREE.Quaternion());
   const parentInRoot = rootWorld.invert().multiply(parentWorld);
   const dirInParent = desiredRoot.clone().normalize().applyQuaternion(parentInRoot.clone().invert());
-  if (dirInParent.lengthSq() < 1e-8) return bindQuat.clone();
+  if (dirInParent.lengthSq() < 1e-8) return { quaternion: bindQuat.clone(), clamped: false, clampRadians: 0 };
   const raw = new THREE.Quaternion().setFromUnitVectors(restLocal.clone().normalize(), dirInParent.normalize());
   return clampTowardBind(bindQuat, raw, limit);
 }
@@ -177,36 +221,44 @@ export function solveArmChain(input: {
   chain.root.updateMatrixWorld(true);
 
   const upperOrigin = chain.root.worldToLocal(chain.upper.getWorldPosition(new THREE.Vector3()));
+  const upperRay = input.elbowTarget.clone().sub(upperOrigin);
+  let upperClamped = false;
+  let upperClampRad = 0;
   if (input.solveUpper) {
-    const desired = input.elbowTarget.clone().sub(upperOrigin);
-    const target = aimInParent(
+    const aim = aimInParent(
       chain.shoulder,
       chain.root,
       bind.upperRest,
-      desired,
+      upperRay,
       UPPER_ARM_LIMIT,
       input.bindUpperQuat ?? new THREE.Quaternion(),
     );
+    upperClamped = aim.clamped;
+    upperClampRad = aim.clampRadians;
     if (applyQuaternion) {
-      applySmoothed(chain.upper, memory.upper, memory.hasUpper, target, input.dtSeconds, quaternionTau);
+      applySmoothed(chain.upper, memory.upper, memory.hasUpper, aim.quaternion, input.dtSeconds, quaternionTau);
       memory.hasUpper = true;
     }
   }
 
   chain.root.updateMatrixWorld(true);
   const elbowNow = chain.root.worldToLocal(chain.forearm.getWorldPosition(new THREE.Vector3()));
+  const forearmRay = input.wristTarget.clone().sub(elbowNow);
+  let forearmClamped = false;
+  let forearmClampRad = 0;
   if (input.solveForearm) {
-    const desired = input.wristTarget.clone().sub(elbowNow);
-    const target = aimInParent(
+    const aim = aimInParent(
       chain.upper,
       chain.root,
       bind.forearmRest,
-      desired,
+      forearmRay,
       FOREARM_LIMIT,
       input.bindForearmQuat ?? new THREE.Quaternion(),
     );
+    forearmClamped = aim.clamped;
+    forearmClampRad = aim.clampRadians;
     if (applyQuaternion) {
-      applySmoothed(chain.forearm, memory.forearm, memory.hasForearm, target, input.dtSeconds, quaternionTau);
+      applySmoothed(chain.forearm, memory.forearm, memory.hasForearm, aim.quaternion, input.dtSeconds, quaternionTau);
       memory.hasForearm = true;
     }
   }
@@ -216,6 +268,18 @@ export function solveArmChain(input: {
   const elbow = chain.root.worldToLocal(chain.forearm.getWorldPosition(new THREE.Vector3()));
   const wristLocal = bind.forearmRest.clone().normalize().multiplyScalar(lengths.forearmLength);
   const wrist = chain.root.worldToLocal(chain.forearm.localToWorld(wristLocal));
+  const upperClass = classifyArmTarget({
+    solved: input.solveUpper,
+    clamped: upperClamped,
+    rayLength: upperRay.length(),
+    lockedLength: lengths.upperLength,
+  });
+  const forearmClass = classifyArmTarget({
+    solved: input.solveForearm,
+    clamped: forearmClamped,
+    rayLength: forearmRay.length(),
+    lockedLength: lengths.forearmLength,
+  });
   return {
     elbow,
     wrist,
@@ -224,6 +288,15 @@ export function solveArmChain(input: {
     forearmTarget: lengths.forearmLength,
     upperActual: upperAfter.distanceTo(elbow),
     forearmActual: elbow.distanceTo(wrist),
+    upperClass,
+    forearmClass,
+    sideClass: worseTargetClass(upperClass, forearmClass),
+    upperClampRad,
+    forearmClampRad,
+    upperEndpoint: elbow.distanceTo(input.elbowTarget),
+    forearmEndpoint: wrist.distanceTo(input.wristTarget),
+    upperDirection: directionError(upperAfter, elbow, upperRay),
+    forearmDirection: directionError(elbow, wrist, forearmRay),
   };
 }
 

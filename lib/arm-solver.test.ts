@@ -3,15 +3,19 @@ import * as THREE from "three";
 import { createSkeleton } from "./garment-mesh";
 import { orthoToStage } from "./tryon-coords";
 import {
+  ARM_TARGET_RULE,
   captureArmLengthBind,
   createArmSolverMemory,
   filterLayerResiduals,
+  FOREARM_LIMIT,
   residualsFromScreenJoints,
   solveArmChain,
+  UPPER_ARM_LIMIT,
   type ArmLengthBind,
   type ArmSideChain,
   type ArmSolveResult,
 } from "./arm-solver";
+import { rayAgainstWorldChain } from "./tryon-fit-target";
 import { rawLandmarkIsFresh } from "./tryon-debug";
 
 const POSITION_TOLERANCE = 1e-3;
@@ -276,6 +280,136 @@ describe("arm solver on a Three.js skeleton", () => {
     expect(Math.abs(movedResidual.errorPx - restResidual.errorPx)).toBeGreaterThan(1);
     expect(movedResidual.modelX).not.toBeCloseTo(restResidual.modelX, 1);
     expect(movedResidual.errorPct).toBeCloseTo((movedResidual.errorPx / 120) * 100, 5);
+  });
+});
+
+describe("actual joint after the matrix update", () => {
+  it("places a reachable elbow and wrist on the target and keeps the locked length", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const bindElbow = rootPoint(chain.root, chain.forearm);
+    const origin = rootPoint(chain.root, chain.upper);
+    const targets = reach(origin, built.bind.L, new THREE.Vector3(-1, 0, 0), new THREE.Vector3(0, -1, 0));
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: targets.elbow,
+      wristTarget: targets.wrist,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.elbow.distanceTo(bindElbow)).toBeGreaterThan(0.05);
+    expect(solved.elbow.distanceTo(targets.elbow)).toBeLessThan(POSITION_TOLERANCE);
+    expect(solved.wrist.distanceTo(targets.wrist)).toBeLessThan(POSITION_TOLERANCE);
+    expect(solved.upperActual).toBeCloseTo(solved.upperTarget, 4);
+    expect(solved.forearmActual).toBeCloseTo(solved.forearmTarget, 4);
+    expect(solved.sideClass).toBe("reachable");
+  });
+
+  it("keeps the locked length when the ray and the world chain disagree", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const locked = built.bind.L.upperLength;
+    const chainPoint = origin.clone().add(new THREE.Vector3(-locked, 0, 0));
+    const rayTarget = chainPoint.clone().add(new THREE.Vector3(0, 0.25, 0));
+    const gap = rayAgainstWorldChain({
+      origin,
+      rayTarget,
+      chainPoint,
+      lockedLength: locked,
+    });
+    expect(gap.unit).toBe("garment-root local");
+    expect(gap.zSign).toContain("smaller");
+    expect(gap.rule).toBe(ARM_TARGET_RULE);
+    expect(gap.endpointGap).toBeCloseTo(0.25, 4);
+    expect(gap.keptLength).toBe(locked);
+
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: rayTarget,
+      wristTarget: rayTarget.clone().add(new THREE.Vector3(0, -locked, 0)),
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.upperActual).toBeCloseTo(locked, 3);
+    expect(solved.upperClass).toBe("out_of_reach");
+    expect(UPPER_ARM_LIMIT).toBe(2.4);
+    expect(FOREARM_LIMIT).toBe(2.2);
+  });
+
+  it("reports a clamped aim separately from a low-confidence segment", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const opposite = origin.clone().add(built.bind.L.upperRest.clone().multiplyScalar(-1));
+    const wrist = opposite.clone().add(new THREE.Vector3(0, -built.bind.L.forearmLength, 0));
+    const clamped = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: opposite,
+      wristTarget: wrist,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(clamped.upperClass).toBe("clamped");
+    expect(clamped.upperClampRad).toBeGreaterThan(0);
+    expect(clamped.upperActual).toBeCloseTo(clamped.upperTarget, 3);
+
+    const quiet = rig();
+    const quietChain = chainOf(quiet, "R");
+    const quietSolved = solveArmChain({
+      chain: quietChain,
+      bind: quiet.bind.R,
+      memory: createArmSolverMemory(),
+      elbowTarget: new THREE.Vector3(1, 0, 0),
+      wristTarget: new THREE.Vector3(1, -1, 0),
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: false,
+      solveForearm: false,
+    });
+    expect(quietSolved.sideClass).toBe("low_confidence");
+    expect(quietChain.upper.quaternion.angleTo(new THREE.Quaternion())).toBeLessThan(1e-4);
+  });
+
+  it("keeps one locked length through a down, bent, forward, and raised pose", () => {
+    const poses = [
+      [new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, -1, 0)],
+      [new THREE.Vector3(-1, -1, 0), new THREE.Vector3(1, -0.2, 0)],
+      [new THREE.Vector3(-0.2, -1, 0), new THREE.Vector3(0, -0.2, 1)],
+      [new THREE.Vector3(-0.2, 1, 0), new THREE.Vector3(-0.2, 1, 0.2)],
+    ];
+    for (const [upperDir, forearmDir] of poses) {
+      const built = rig();
+      const chain = chainOf(built, "L");
+      const origin = rootPoint(chain.root, chain.upper);
+      const ratios = { upper: 1.1, forearm: 0.9 };
+      const targets = reach(origin, built.bind.L, upperDir!, forearmDir!, ratios);
+      const solved = solve(chain, built.bind.L, targets.elbow, targets.wrist, ratios);
+      expect(solved.upperActual).toBeCloseTo(built.bind.L.upperLength * 1.1, 3);
+      expect(solved.forearmActual).toBeCloseTo(built.bind.L.forearmLength * 0.9, 3);
+      const again = solve(chain, built.bind.L, targets.elbow, targets.wrist, ratios);
+      expect(again.upperActual).toBeCloseTo(solved.upperActual, 3);
+    }
   });
 });
 
