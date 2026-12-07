@@ -2,7 +2,17 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import { createSkeleton } from "./garment-mesh";
-import { compareArmLengthStarts, CUFF_MESH_USED, FIT_UNIT_CHAIN, measureGlbSockets, measureProceduralSockets, WRIST_ANCHOR } from "./tryon-fit-units";
+import {
+  compareArmLengthStarts,
+  CUFF_MESH_USED,
+  FIT_COORDINATE_CHAIN,
+  FIT_UNIT_CHAIN,
+  measureGlbRestMetrics,
+  measureGlbSleeveFollowsForearm,
+  measureGlbSockets,
+  measureProceduralSockets,
+  WRIST_ANCHOR,
+} from "./tryon-fit-units";
 
 const GLB = new URL("../public/models/longsleeve-racing.glb", import.meta.url);
 
@@ -49,5 +59,44 @@ describe("fit unit map", () => {
     expect(compared.skeleton.length).toBeCloseTo(compared.solverTarget.length, 3);
     expect(compared.effective.length).toBeCloseTo(compared.skeleton.length * compared.effective.groupScale, 6);
     expect(compared.cuffVerticesUsed).toBe(false);
+  });
+
+  it("documents the live crop, mirror, FOV, and group-scale path", () => {
+    expect(FIT_COORDINATE_CHAIN.map((step) => step.step)).toEqual([
+      "source video",
+      "CSS video",
+      "landmarks",
+      "camera",
+      "group scale",
+      "arm ratios",
+    ]);
+    expect(FIT_COORDINATE_CHAIN.find((step) => step.step === "group scale")?.note).toContain("not calibration S/T");
+  });
+
+  it("measures rest GLB torso and sleeve bounds against the bind arm lengths", async () => {
+    const measured = await measureGlbRestMetrics(fileURLToPath(GLB));
+    expect(measured.shoulderWidth).toBeGreaterThan(0.5);
+    expect(measured.upperArmLengthL).toBeGreaterThan(0.1);
+    expect(measured.forearmLengthL).toBeGreaterThan(0.1);
+    expect(measured.torsoBox?.size.y).toBeGreaterThan(0.4);
+    const sleeve = measured.sleeveLBox;
+    expect(sleeve).not.toBeNull();
+    expect(sleeve!.size.x + sleeve!.size.y + sleeve!.size.z).toBeGreaterThan(0.2);
+    expect(measured.wristAnchor).toBe("forearm offset tip");
+    // Plan 02 evidence: bind units, not screen px.
+    expect(measured.whole.size.y).toBeGreaterThan(measured.torsoBox!.size.y);
+    expect(measured.shoulderWidth).toBeCloseTo(0.74, 2);
+  });
+
+  it("checks whether the GLB sleeve surface moves when arm ratios change", async () => {
+    const measured = await measureGlbSleeveFollowsForearm(fileURLToPath(GLB), 1.2, 1.2);
+    expect(measured.tipDeltaForearm).toBeGreaterThan(0.02);
+    expect(measured.elbowDeltaUpper).toBeGreaterThan(0.02);
+    expect(measured.wristAnchor).toBe("forearm offset tip");
+    expect(measured.cuffVerticesUsed).toBe(false);
+    expect(measured.sleeveFollowsForearmTip).toBe(false);
+    expect(measured.sleeveDeltaForearm).toBe(0);
+    expect(measured.sleeveFollowsUpperLength).toBe(true);
+    expect(measured.sleeveDeltaUpper).toBeGreaterThan(0.02);
   });
 });

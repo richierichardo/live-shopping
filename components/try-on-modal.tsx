@@ -621,6 +621,7 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
     });
     const debugFrame = renderer.getDebugFrame();
     meter.renderMs.push(debugFrame.lastRenderMs);
+    meter.groupScale = debugFrame.groupScale;
     if (debugFrame.solverRan) {
       meter.solverMs.push(debugFrame.lastSolverMs);
       meter.armTargetLabel = formatArmTargetLabel(debugFrame.armTargets);
@@ -1331,6 +1332,9 @@ export function TryOnModal({ product, onClose }: { product: Product; onClose: ()
               </dl>
               <p className="tryon-debug-joints">
                 scale S {debugSnapshot.shoulderRatio.toFixed(2)} · T {debugSnapshot.torsoRatio.toFixed(2)} · arm {debugSnapshot.upperArmRatio.toFixed(2)} · cal {debugSnapshot.calibrationLabel}
+              </p>
+              <p className="tryon-debug-joints">
+                groupScale {debugSnapshot.groupScale.toFixed(3)} (placement, not S/T)
               </p>
               <p className="tryon-debug-joints">
                 target {debugSnapshot.armTargetLabel}

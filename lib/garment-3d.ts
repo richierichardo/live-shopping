@@ -76,12 +76,16 @@ export type GarmentDebugFrame = {
   segmentLengths: SegmentLengthReport;
   cameraProjection: string;
   torsoProjection: TorsoProjectionDiagnostic | null;
+  /** Same scalar as garmentGroup.scale and torsoProjection.scale. Not the S/T calibration ratios. */
+  groupScale: number;
   armTargets: {
     left: TargetClass;
     right: TargetClass;
     clampRadians: number;
     endpointError: number;
     directionError: number;
+    /** Max per-segment |ray-locked|/locked quality gap. Not the chain reach label. */
+    segmentGap: number;
   };
 };
 
@@ -407,7 +411,9 @@ export async function createGarment3DRenderer(
     clampRadians: 0,
     endpointError: 0,
     directionError: 0,
+    segmentGap: 0,
   };
+  let groupScale = 1;
   const armMemory: Record<"L" | "R", ArmSolverMemory> = {
     L: createArmSolverMemory(),
     R: createArmSolverMemory(),
@@ -559,7 +565,8 @@ export async function createGarment3DRenderer(
     hideGarment = false;
     garmentGroup.visible = true;
     garmentGroup.position.set(0, 0, -TORSO_PLANE_DISTANCE);
-    garmentGroup.scale.setScalar(torsoPlaneHeight() / 1.85);
+    groupScale = torsoPlaneHeight() / 1.85;
+    garmentGroup.scale.setScalar(groupScale);
     garmentGroup.rotation.set(inspectRotation.x, inspectRotation.y, 0);
     finishRender(width, height, "inactive");
   };
@@ -715,6 +722,7 @@ export async function createGarment3DRenderer(
       return;
     }
     torsoProjection.scale = placement.scale;
+    groupScale = placement.scale;
     resetBones();
 
     garmentGroup.visible = true;
@@ -831,6 +839,7 @@ export async function createGarment3DRenderer(
       clamp: Math.max(solved.upperClampRad, solved.forearmClampRad),
       endpoint: Math.max(solved.upperEndpoint, solved.forearmEndpoint),
       direction: Math.max(solved.upperDirection, solved.forearmDirection),
+      segmentGap: Math.max(solved.upperSegmentGap, solved.forearmSegmentGap),
     });
 
     const solverStarted = performance.now();
@@ -844,6 +853,7 @@ export async function createGarment3DRenderer(
       clampRadians: Math.max(leftReport.clamp, rightReport.clamp),
       endpointError: Math.max(leftReport.endpoint, rightReport.endpoint),
       directionError: Math.max(leftReport.direction, rightReport.direction),
+      segmentGap: Math.max(leftReport.segmentGap, rightReport.segmentGap),
     };
     lastSolverMs = measureStageMs(solverStarted, performance.now());
     solverRan = true;
@@ -900,6 +910,7 @@ export async function createGarment3DRenderer(
         },
         cameraProjection: PERSPECTIVE_CAMERA_LABEL,
         torsoProjection: torsoProjection ? { ...torsoProjection } : null,
+        groupScale,
         armTargets: { ...armTargets },
       };
     },

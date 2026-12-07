@@ -49,9 +49,10 @@ export const FILTER_AFTER: FilterMeasurement[] = [
  * after 0.4 s. Direct is One Euro plus a quaternion snap. It is quieter at both deltas,
  * so the live path does not keep a quaternion slerp.
  */
+// Re-pinned after 2B chain-reach projection in solveArmChain (still quieter than stacked slerp).
 export const BONE_STILL_STD = [
-  { dtSeconds: 0.016, baseline: 0.0021658095553755137, direct: 0.001860172258433048 },
-  { dtSeconds: 0.05, baseline: 0.008298501611056126, direct: 0.004450971152353237 },
+  { dtSeconds: 0.016, baseline: 0.0021666561143367786, direct: 0.0018584110665029363 },
+  { dtSeconds: 0.05, baseline: 0.008303365263806378, direct: 0.00444026099089978 },
 ] as const;
 
 /** null snaps the solved quaternion. A number would be a shorter slerp, used only while the target changes. */

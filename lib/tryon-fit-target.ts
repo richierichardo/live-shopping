@@ -36,7 +36,7 @@ export function rayAgainstWorldChain(input: {
 }
 
 export function formatArmTargetLabel(targets: GarmentDebugFrame["armTargets"]) {
-  return `L ${targets.left} · R ${targets.right} · dir ${targets.directionError.toFixed(2)} · end ${targets.endpointError.toFixed(2)} · clamp ${targets.clampRadians.toFixed(2)}`;
+  return `L ${targets.left} · R ${targets.right} · dir ${targets.directionError.toFixed(2)} · end ${targets.endpointError.toFixed(2)} · clamp ${targets.clampRadians.toFixed(2)} · gap ${targets.segmentGap.toFixed(2)}`;
 }
 
 function elbowBendDegrees(pose: GarmentPose, side: "left" | "right") {

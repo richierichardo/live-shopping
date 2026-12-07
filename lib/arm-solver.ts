@@ -9,6 +9,9 @@
  * - Length is the root-local distance after ancestor bone transforms. bone.scale stays
  *   (1, 1, 1), so a parent scale cannot multiply the forearm a second time.
  *   The garment group's screen scale is outside this length.
+ *
+ * Reachability is the wrist distance from the upper-arm origin against L1+L2 and |L1-L2|.
+ * A per-segment ray-vs-locked length gap is a quality metric, not the reach label.
  */
 
 import * as THREE from "three";
@@ -17,17 +20,21 @@ import { dtAlpha } from "./tryon-track";
 export const ARM_SOLVER_TAU = 0.08;
 export const UPPER_ARM_LIMIT = 2.4;
 export const FOREARM_LIMIT = 2.2;
-/** Relative gap between the screen-ray length and the locked bone length. */
-export const ARM_REACH_RATIO = 0.08;
+/** Quality flag only: relative gap between a segment ray and its locked length. */
+export const ARM_SEGMENT_GAP_RATIO = 0.08;
+/** @deprecated Use ARM_SEGMENT_GAP_RATIO. Kept so older imports keep compiling during the rename. */
+export const ARM_REACH_RATIO = ARM_SEGMENT_GAP_RATIO;
 
-export type TargetClass = "reachable" | "out_of_reach" | "clamped" | "low_confidence";
+export type TargetClass = "reachable" | "too_far" | "too_close" | "clamped" | "low_confidence";
+export type ChainReachClass = "reachable" | "too_far" | "too_close";
 
 /**
  * The screen ray supplies direction. Locked length stays put.
  * MediaPipe world Z is smaller when the joint is closer to the camera.
  * That Z only moves the existing depth plane. No extra depth is added to shrink pixels.
+ * Wrist targets outside L1+L2 or inside |L1-L2| are projected onto the valid sphere first.
  */
-export const ARM_TARGET_RULE = "ray direction, locked length, existing depth plane";
+export const ARM_TARGET_RULE = "ray direction, locked length, chain reach clamp, existing depth plane";
 
 export type ArmSideChain = {
   root: THREE.Object3D;
@@ -59,18 +66,25 @@ export type ArmSolveResult = {
   forearmTarget: number;
   upperActual: number;
   forearmActual: number;
+  /** Aim status for the upper segment (confidence / rotation clamp). */
   upperClass: TargetClass;
+  /** Aim status for the forearm segment (confidence / rotation clamp). */
   forearmClass: TargetClass;
+  /** Chain reach for the wrist, with rotation clamp taking priority when present. */
   sideClass: TargetClass;
+  reachClass: ChainReachClass;
   /** Radians removed by the existing rotation limit. Separate from screen residual. */
   upperClampRad: number;
   forearmClampRad: number;
-  /** Root-local distance from the actual joint to the ray target. */
+  /** Root-local distance from the actual joint to the (possibly projected) aim target. */
   upperEndpoint: number;
   forearmEndpoint: number;
   /** Radians between the solved segment and the ray direction. */
   upperDirection: number;
   forearmDirection: number;
+  /** |ray - locked| / locked for each segment. Quality only. */
+  upperSegmentGap: number;
+  forearmSegmentGap: number;
 };
 
 export type ScreenJointResidual = {
@@ -139,16 +153,68 @@ function clampTowardBind(bind: THREE.Quaternion, target: THREE.Quaternion, limit
   return { quaternion: bind.clone().slerp(target, t), clamped: true, clampRadians: angle - limit };
 }
 
-export function classifyArmTarget(input: { solved: boolean; clamped: boolean; rayLength: number; lockedLength: number }): TargetClass {
-  if (!input.solved) return "low_confidence";
-  if (input.clamped) return "clamped";
-  const gap = Math.abs(input.rayLength - input.lockedLength) / Math.max(input.lockedLength, 1e-4);
-  if (gap > ARM_REACH_RATIO) return "out_of_reach";
+export function segmentLengthGap(rayLength: number, lockedLength: number) {
+  return Math.abs(rayLength - lockedLength) / Math.max(lockedLength, 1e-4);
+}
+
+export function classifyChainReach(distance: number, upperLength: number, forearmLength: number): ChainReachClass {
+  const maxR = upperLength + forearmLength;
+  const minR = Math.abs(upperLength - forearmLength);
+  const eps = 1e-4 * Math.max(maxR, 1e-4);
+  if (distance > maxR + eps) return "too_far";
+  if (distance < minR - eps) return "too_close";
   return "reachable";
 }
 
+/** Project the wrist onto the valid two-bone sphere. Lengths stay locked. */
+export function projectWristToChainReach(
+  origin: THREE.Vector3,
+  wristTarget: THREE.Vector3,
+  upperLength: number,
+  forearmLength: number,
+) {
+  const maxR = upperLength + forearmLength;
+  const minR = Math.abs(upperLength - forearmLength);
+  const delta = wristTarget.clone().sub(origin);
+  const distance = delta.length();
+  const reachClass = classifyChainReach(distance, upperLength, forearmLength);
+  if (distance < 1e-8) {
+    const fallback = new THREE.Vector3(0, -1, 0).multiplyScalar(Math.max(minR, maxR * 0.5, 1e-4));
+    return { point: origin.clone().add(fallback), reachClass: "too_close" as ChainReachClass, distance: 0 };
+  }
+  const dir = delta.multiplyScalar(1 / distance);
+  if (reachClass === "too_far") {
+    return { point: origin.clone().add(dir.clone().multiplyScalar(maxR)), reachClass, distance };
+  }
+  if (reachClass === "too_close") {
+    return { point: origin.clone().add(dir.clone().multiplyScalar(Math.max(minR, 1e-4))), reachClass, distance };
+  }
+  return { point: wristTarget.clone(), reachClass, distance };
+}
+
+/** Segment aim label: confidence and rotation clamp only. Not chain reach. */
+export function classifySegmentAim(input: { solved: boolean; clamped: boolean }): TargetClass {
+  if (!input.solved) return "low_confidence";
+  if (input.clamped) return "clamped";
+  return "reachable";
+}
+
+/**
+ * @deprecated Prefer classifyChainReach / classifySegmentAim.
+ * Kept as a thin wrapper so older call sites compile until updated.
+ */
+export function classifyArmTarget(input: { solved: boolean; clamped: boolean; rayLength: number; lockedLength: number }): TargetClass {
+  return classifySegmentAim({ solved: input.solved, clamped: input.clamped });
+}
+
 export function worseTargetClass(left: TargetClass, right: TargetClass): TargetClass {
-  const rank: Record<TargetClass, number> = { clamped: 3, out_of_reach: 2, low_confidence: 1, reachable: 0 };
+  const rank: Record<TargetClass, number> = {
+    clamped: 4,
+    too_far: 3,
+    too_close: 3,
+    low_confidence: 1,
+    reachable: 0,
+  };
   return rank[left] >= rank[right] ? left : right;
 }
 
@@ -221,7 +287,16 @@ export function solveArmChain(input: {
   chain.root.updateMatrixWorld(true);
 
   const upperOrigin = chain.root.worldToLocal(chain.upper.getWorldPosition(new THREE.Vector3()));
-  const upperRay = input.elbowTarget.clone().sub(upperOrigin);
+  const projected = projectWristToChainReach(
+    upperOrigin,
+    input.wristTarget,
+    lengths.upperLength,
+    lengths.forearmLength,
+  );
+  const wristAim = projected.point;
+  const reachClass = projected.reachClass;
+  const elbowAim = input.elbowTarget;
+  const upperRay = elbowAim.clone().sub(upperOrigin);
   let upperClamped = false;
   let upperClampRad = 0;
   if (input.solveUpper) {
@@ -243,7 +318,7 @@ export function solveArmChain(input: {
 
   chain.root.updateMatrixWorld(true);
   const elbowNow = chain.root.worldToLocal(chain.forearm.getWorldPosition(new THREE.Vector3()));
-  const forearmRay = input.wristTarget.clone().sub(elbowNow);
+  const forearmRay = wristAim.clone().sub(elbowNow);
   let forearmClamped = false;
   let forearmClampRad = 0;
   if (input.solveForearm) {
@@ -268,18 +343,11 @@ export function solveArmChain(input: {
   const elbow = chain.root.worldToLocal(chain.forearm.getWorldPosition(new THREE.Vector3()));
   const wristLocal = bind.forearmRest.clone().normalize().multiplyScalar(lengths.forearmLength);
   const wrist = chain.root.worldToLocal(chain.forearm.localToWorld(wristLocal));
-  const upperClass = classifyArmTarget({
-    solved: input.solveUpper,
-    clamped: upperClamped,
-    rayLength: upperRay.length(),
-    lockedLength: lengths.upperLength,
-  });
-  const forearmClass = classifyArmTarget({
-    solved: input.solveForearm,
-    clamped: forearmClamped,
-    rayLength: forearmRay.length(),
-    lockedLength: lengths.forearmLength,
-  });
+  const upperClass = classifySegmentAim({ solved: input.solveUpper, clamped: upperClamped });
+  const forearmClass = classifySegmentAim({ solved: input.solveForearm, clamped: forearmClamped });
+  const sideClass = !input.solveUpper && !input.solveForearm
+    ? "low_confidence"
+    : worseTargetClass(reachClass, worseTargetClass(upperClass, forearmClass));
   return {
     elbow,
     wrist,
@@ -290,13 +358,16 @@ export function solveArmChain(input: {
     forearmActual: elbow.distanceTo(wrist),
     upperClass,
     forearmClass,
-    sideClass: worseTargetClass(upperClass, forearmClass),
+    sideClass,
+    reachClass,
     upperClampRad,
     forearmClampRad,
-    upperEndpoint: elbow.distanceTo(input.elbowTarget),
+    upperEndpoint: elbow.distanceTo(elbowAim),
     forearmEndpoint: wrist.distanceTo(input.wristTarget),
     upperDirection: directionError(upperAfter, elbow, upperRay),
     forearmDirection: directionError(elbow, wrist, forearmRay),
+    upperSegmentGap: segmentLengthGap(upperRay.length(), lengths.upperLength),
+    forearmSegmentGap: segmentLengthGap(forearmRay.length(), lengths.forearmLength),
   };
 }
 

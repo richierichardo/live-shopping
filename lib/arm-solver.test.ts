@@ -344,9 +344,62 @@ describe("actual joint after the matrix update", () => {
       solveForearm: true,
     });
     expect(solved.upperActual).toBeCloseTo(locked, 3);
-    expect(solved.upperClass).toBe("out_of_reach");
+    expect(solved.upperSegmentGap).toBeGreaterThan(0.08);
+    // Segment gap is quality only; it must not become too_far by itself.
+    expect(solved.upperClass).not.toBe("too_far");
     expect(UPPER_ARM_LIMIT).toBe(2.4);
     expect(FOREARM_LIMIT).toBe(2.2);
+  });
+
+  it("projects a wrist that is too far onto L1+L2 and keeps a finite pose", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const maxR = built.bind.L.upperLength + built.bind.L.forearmLength;
+    const far = origin.clone().add(new THREE.Vector3(-1, -1, 0).normalize().multiplyScalar(maxR * 2.5));
+    const elbow = origin.clone().add(new THREE.Vector3(-1, -0.2, 0).normalize().multiplyScalar(built.bind.L.upperLength));
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: elbow,
+      wristTarget: far,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.reachClass).toBe("too_far");
+    expect(solved.sideClass).toBe("too_far");
+    expect(Number.isFinite(solved.wrist.x)).toBe(true);
+    expect(solved.upperActual).toBeCloseTo(solved.upperTarget, 3);
+    expect(solved.forearmActual).toBeCloseTo(solved.forearmTarget, 3);
+    expect(solved.upperOrigin.distanceTo(solved.wrist)).toBeLessThan(maxR + 1e-2);
+  });
+
+  it("projects a wrist that is too close onto |L1-L2| without NaN", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: origin.clone().add(new THREE.Vector3(-0.01, 0, 0)),
+      wristTarget: origin.clone(),
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.reachClass).toBe("too_close");
+    expect(["too_close", "clamped"]).toContain(solved.sideClass);
+    expect(Number.isFinite(solved.wrist.x + solved.wrist.y + solved.wrist.z)).toBe(true);
+    expect(solved.upperActual).toBeCloseTo(solved.upperTarget, 3);
   });
 
   it("reports a clamped aim separately from a low-confidence segment", () => {

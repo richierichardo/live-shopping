@@ -221,7 +221,10 @@ describe("frozen fit replay", () => {
       expect(shoulder.coverage.sampled).toBe(FIT_2A_ON_BASELINE.sampled);
       expect(shoulder.coverage.compared).toBe(FIT_2A_ON_BASELINE.compared);
       expect(same.missing).toBe(0);
+      const stillTimes = new Set([...times].filter((timeSec) => timeSec >= 6 && timeSec <= 9));
+      const stillSame = residualsOnTimes(shoulder, stillTimes);
       expect(same.full.filteredSkeleton).toEqual(FIT_2A_ON_BASELINE.filteredSkeleton);
+      expect(stillSame.full.filteredSkeleton).toEqual(FIT_2A_ON_BASELINE.stillFilteredSkeleton);
       expect(summarizeReplayTargets(shoulder)).toEqual(FIT_2B_ON_2A);
     } finally {
       view.dispose();

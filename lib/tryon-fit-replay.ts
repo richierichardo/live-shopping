@@ -390,7 +390,7 @@ export function replayFrozenFit(
 export function summarizeReplayTargets(report: FitReplayReport) {
   const classes: Record<string, number> = {};
   const solverMs: number[] = [];
-  const clampFrames = { compared: 0, clamped: 0, unreachable: 0, low: 0 };
+  const clampFrames = { compared: 0, clamped: 0, tooFar: 0, tooClose: 0, low: 0 };
   const scenarioPairs: Record<string, { shoulder: number[]; elbow: number[]; wrist: number[] }> = {};
   for (const frame of report.frames) {
     if (!frame.compared || !frame.target || !frame.limbs) continue;
@@ -398,7 +398,8 @@ export function summarizeReplayTargets(report: FitReplayReport) {
     for (const side of [frame.target.left, frame.target.right]) {
       classes[side] = (classes[side] ?? 0) + 1;
       if (side === "clamped") clampFrames.clamped += 1;
-      if (side === "out_of_reach") clampFrames.unreachable += 1;
+      if (side === "too_far") clampFrames.tooFar += 1;
+      if (side === "too_close") clampFrames.tooClose += 1;
       if (side === "low_confidence") clampFrames.low += 1;
     }
     solverMs.push(frame.target.solverMs);

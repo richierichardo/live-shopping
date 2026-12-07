@@ -6,28 +6,27 @@ Data produk serta stok masih mock. Keranjang dan order demo disimpan di `localSt
 
 ## Status dan bukti pemeriksaan
 
-**Milestone saat ini: Fase 2A–2B parsial.** Infrastruktur latensi, filter, dan orientasi tetap ada. Rasio lengan memakai lebar bahu. Setiap target lengan dikelompokkan tanpa mengubah panjang yang sudah dikunci dan tanpa membuka batas rotasi. Ujung yang diukur adalah ujung offset lengan bawah, bukan vertex cuff. Review QA Fase 1 belum dinyatakan lulus. Webcam INBook belum terverifikasi.
+**Milestone saat ini: Fase 2A–2B parsial.** Infrastruktur latensi, filter, dan orientasi tetap ada. Rasio lengan memakai lebar bahu. Label jangkauan memakai rantai L1+L2 (`reachable` / `too_far` / `too_close`); target di luar jangkauan diproyeksikan ke batas valid tanpa mengubah panjang ruas terkunci dan tanpa membuka batas rotasi. Gap panjang satu ruas adalah metrik kualitas, bukan label `too_far`. Ujung yang diukur adalah ujung offset lengan bawah, bukan vertex cuff. Coverage torso/cuff belum (blocker 3A/3B). Review QA Fase 1 belum dinyatakan lulus. Webcam INBook belum terverifikasi.
 
-Pengukuran `VID_20261204` pada daftar landmark yang sama, 7 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak:
+Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`), 7 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak:
 
 | Kolom | Bahu | Siku | Pergelangan | Cakupan |
 | --- | --- | --- | --- | --- |
-| Baseline torso | median 1,55% | median 16,77% | median 32,51% | 348 dibandingkan |
-| 2A rumus bahu | median 1,55% | median 6,28% | median 14,70% | 348 yang sama, 0 hilang |
-| 2A+2B | sama dengan 2A | sama dengan 2A | sama dengan 2A | 348 yang sama |
+| Baseline torso | median 1,55% | median 16,77% | median 32,80% | 348 dibandingkan |
+| 2A rumus bahu + proyeksi jangkauan 2B | median 1,55% | median 6,28% | median 14,76% | 348 yang sama, 0 hilang |
 
-Kelas pada 696 sisi: 620 di luar jangkauan, 60 terjangkau, 15 ter-clamp, 1 keyakinan rendah. Batas rotasi tetap 2,4 dan 2,2 radian. Jam replay memakai waktu media, jadi milidetik solver pada replay itu bukan waktu perangkat. Angka ini bukan hasil webcam INBook.
+Kelas jangkauan rantai pada 696 sisi: 225 `too_far`, 455 `reachable`, 15 `clamped`, 1 `low_confidence` (`too_close` 0 pada klip ini). Batas rotasi tetap 2,4 dan 2,2 radian. Bahu/siku residual 2A tidak berubah; pergelangan bergeser sedikit karena proyeksi. Jam replay memakai waktu media, jadi milidetik solver pada replay itu bukan waktu perangkat. Angka ini bukan hasil webcam INBook.
 
-Pemeriksaan pada working tree **25 November 2026**, setelah implementasi Plan 03–04:
+Pemeriksaan pada working tree **7 Desember 2026**, setelah Fase 2B Fix 03–04:
 
 | Pemeriksaan | Hasil | Batas bukti |
 | --- | --- | --- |
-| `npm test` | Lulus: 15 berkas, 132/132 tes (38 tes orientasi) | Sebelum Plan 03–04: 112/112 tes; bukan pengukuran FPS perangkat |
+| `npm test` | Lulus: 19 berkas, 207/207 tes | Bukan pengukuran FPS perangkat / INBook |
 | `npm run typecheck` | Lulus | Konsistensi tipe |
 | `npm run build` | Lulus | Build produksi; bukan validasi visual |
-| Perbandingan filter sebelum/sesudah | Teruji sintetis di `lib/tryon-filter.test.ts` dan `lib/tryon-filter-baseline.ts` | Input yang sama; bukan benchmark webcam INBook |
-| Visual kondisi yang didukung dan performa perangkat | Belum terverifikasi dalam pemeriksaan ini | Memerlukan input live/rekaman yang sesuai dan perangkat sasaran |
-| Review QA Fase 1 | Belum direview | Plan 01–04 diotorisasi secara eksplisit; bukan bukti lulus QA |
+| Perbandingan filter sebelum/sesudah | Teruji sintetis di `lib/tryon-filter.test.ts` dan `lib/tryon-filter-baseline.ts` | Pin bone-still diperbarui setelah proyeksi jangkauan 2B; keputusan direct < baseline tetap |
+| Visual GLB `VID_20261204` | Cuplikan agent pada fixture + asset `glb` di `plan/p04-*.png` | Mesin agent, bukan webcam INBook |
+| Review QA Fase 1 | Belum direview | Plan 2B fix diotorisasi secara eksplisit; bukan bukti lulus QA |
 
 Contoh angka fixture filter pada interval 0,016 detik: simpangan baku posisi diam turun dari **0,548 menjadi 0,352 px**, dan error 50 ms setelah gerakan cepat turun dari **71,893 menjadi 12,314 px**. Gerakan lambat memiliki waktu respons 63% yang meningkat dari **72 menjadi 88 ms**; perbaikan ini memiliki tradeoff, bukan percepatan semua gerakan. Angka lengkap untuk beberapa pola dan delta waktu ada di modul baseline tersebut.
 
