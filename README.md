@@ -6,28 +6,22 @@ Data produk serta stok masih mock. Keranjang dan order demo disimpan di `localSt
 
 ## Status dan bukti pemeriksaan
 
-**Milestone saat ini: Fase 2B parsial + 3A–3B parsial.** Rasio lengan memakai lebar bahu; IK dua ruas analitik (wrist prioritas, elbow sebagai pole); jangkauan L1+L2 dengan proyeksi; limit rotasi 2,4 / 2,2. Diagnostik cuff mengonversi vertex skinned mesh-local → world sebelum jarak ke wrist bone. Rig memuat `wrist.L`/`wrist.R`; skin cuff mengikuti forearm. Profil torso GLB lebih lebar/dalam; ukuran on-screen dari `groupScale` placement. Coverage/occlusion baju asli = Fase 4, belum diklaim. Review QA Fase 1 belum lulus. Webcam / INBook belum terverifikasi.
+**Milestone saat ini: Fase 2B parsial + 3A–3B parsial.** Rasio lengan memakai lebar bahu; IK dua ruas analitik (wrist prioritas, elbow pole) dengan hysteresis bidang tekukan (`BEND_FLIP_STRENGTH_RATIO`); jangkauan L1+L2 dengan proyeksi; limit rotasi 2,4 / 2,2. Diagnostik cuff: mesh-local → world. Rig `wrist.L`/`wrist.R`; torso bake lebih lebar/dalam. Coverage baju asli = Fase 4. Webcam / INBook belum terverifikasi.
 
-Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`), 8 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak (setelah two-bone IK):
+Pengukuran `VID_20261204` (SHA `f8915abc…04b4`), sama sebelum/sesudah fix bend di atas `11e942e`: 369 sampel, 348 dibandingkan, 21 ditolak. Residual filtered→skeleton **tidak berubah** vs `11e942e` (shoulder-path median elbow 12,52%, wrist ~0% / p95 37,55%). Jump frame-ke-frame residual siku (Δ% lebar bahu): median 2,27%, p95 14,91%, 21 pasangan &gt;20%. Trade-off elbow↑ / wrist↓ dari IK dua ruas tetap; fix ini menstabilkan sisi tekukan, bukan mengubah objective. Bukan hasil webcam INBook.
 
-| Kolom | Bahu | Siku | Pergelangan | Cakupan |
-| --- | --- | --- | --- | --- |
-| Baseline torso (filtered→skeleton) | median 1,55% | median 24,50% | median 14,51% | 348 dibandingkan |
-| 2A rumus bahu + IK dua ruas 2B | median 1,55% | median 12,52% | median ~0% (p95 37,55%) | 348 yang sama, 0 hilang |
-
-Sebelum IK (commit `005de45`): torso wrist median 32,80% / bahu-path wrist 14,76%; elbow torso 16,77% / bahu-path 6,28%. Trade-off: wrist median turun, elbow residual naik saat landmark siku tidak konsisten dengan L1+L2. Kelas jangkauan tetap 225 `too_far`, 455 `reachable`, 15 `clamped`, 1 `low_confidence`. Batas rotasi 2,4 / 2,2. Jam replay = waktu media (bukan milidetik perangkat). Bukan hasil webcam INBook.
-
-Pemeriksaan pada working tree **8 Desember 2026**, setelah perbaikan 2B:
+Pemeriksaan working tree **8 Desember 2026**, setelah stabilisasi bend-plane:
 
 | Pemeriksaan | Hasil | Batas bukti |
 | --- | --- | --- |
-| `npm test` | Lulus: 19 berkas, 212/212 tes | Bukan pengukuran FPS perangkat / INBook |
-| `npm run typecheck` | Lulus | Konsistensi tipe |
-| `npm run build` | Lulus | Build produksi; bukan validasi visual |
-| Cuff mesh vs wrist bone | World-space setelah `localToWorld`; transform parent non-identitas + GLB solve | Bukan bukti fotorealistis / ukuran cm |
-| Counterexample elbow tidak konsisten | Wrist residual &lt;5% panjang rantai pada skeleton Three.js | Sintetis; bukan video pengguna |
-| Visual GLB over video | Belum diambil pada sesi ini | Fixture MP4 ada; screenshot live belum |
-| Review QA Fase 1 | Belum direview | Bukan bukti lulus QA |
+| `npm test` | Lulus: 20 berkas, 218/218 tes | Bukan FPS / INBook |
+| `npm run typecheck` | Lulus | Tipe |
+| `npm run build` | Lulus | Bukan validasi visual |
+| Flip hint ±0,001 | Elbow jump &lt;0,05 unit (was ~1,43) | Sintetis IK |
+| Axis berubah + hint ambigu | Plane ⊥ axis; L1/L2 terjaga | Sintetis IK |
+| Cuff GLB world-space | Tetap lulus | Bukan cm anatomi |
+| Visual GLB over video | Belum di sesi ini | Fixture MP4 ada |
+| Review QA Fase 1 | Belum | — |
 
 Contoh angka fixture filter pada interval 0,016 detik: simpangan baku posisi diam turun dari **0,548 menjadi 0,352 px**, dan error 50 ms setelah gerakan cepat turun dari **71,893 menjadi 12,314 px**. Gerakan lambat memiliki waktu respons 63% yang meningkat dari **72 menjadi 88 ms**; perbaikan ini memiliki tradeoff, bukan percepatan semua gerakan. Angka lengkap untuk beberapa pola dan delta waktu ada di modul baseline tersebut.
 

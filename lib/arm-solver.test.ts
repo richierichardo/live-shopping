@@ -498,6 +498,9 @@ describe("actual joint after the matrix update", () => {
       solveForearm: true,
     });
     expect(solved.reachClass).toBe("reachable");
+    expect(solved.wristAimReplaced).toBe(true);
+    // Original target was the origin; residual must not claim a hit on that point.
+    expect(solved.forearmEndpoint).toBeGreaterThan(L * 0.2);
     expect(Number.isFinite(solved.wrist.x + solved.wrist.y + solved.wrist.z)).toBe(true);
     expect(solved.upperActual).toBeCloseTo(L, 3);
     expect(solved.forearmActual).toBeCloseTo(L, 3);
@@ -564,6 +567,35 @@ describe("actual joint after the matrix update", () => {
     if (bendA.lengthSq() > 1e-8 && bendB.lengthSq() > 1e-8) {
       expect(bendA.normalize().dot(bendB.normalize())).toBeGreaterThan(0.85);
     }
+    expect(first.elbow.distanceTo(second.elbow)).toBeLessThan(built.bind.L.upperLength * 0.15);
+  });
+
+  it("keeps elbow side under tiny opposite hints on the live skeleton chain", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const L1 = built.bind.L.upperLength;
+    const L2 = built.bind.L.forearmLength;
+    const wrist = origin.clone().add(new THREE.Vector3(-1, -0.2, 0).normalize().multiplyScalar((L1 + L2) * 0.7));
+    const memory = createArmSolverMemory();
+    const along = wrist.clone().sub(origin).normalize();
+    const perp = new THREE.Vector3(0, 0, 1).sub(along.clone().multiplyScalar(along.z)).normalize();
+    const baseElbow = origin.clone().addScaledVector(along, L1 * 0.55).addScaledVector(perp, L1 * 0.4);
+    const first = solveArmChain({
+      chain, bind: built.bind.L, memory, elbowTarget: baseElbow, wristTarget: wrist,
+      upperRatio: 1, forearmRatio: 1, dtSeconds: 1 / 30, quaternionTau: null,
+      solveUpper: true, solveForearm: true,
+    });
+    const flippedHint = origin.clone().addScaledVector(along, L1 * 0.55).addScaledVector(perp, -L1 * 0.001);
+    const second = solveArmChain({
+      chain, bind: built.bind.L, memory, elbowTarget: flippedHint, wristTarget: wrist,
+      upperRatio: 1, forearmRatio: 1, dtSeconds: 1 / 30, quaternionTau: null,
+      solveUpper: true, solveForearm: true,
+    });
+    expect(first.wrist.distanceTo(wrist)).toBeLessThan(0.05);
+    expect(second.wrist.distanceTo(wrist)).toBeLessThan(0.05);
+    expect(first.elbow.distanceTo(second.elbow)).toBeLessThan(L1 * 0.08);
+    expect(second.bendPlaneSource).toBe("memory");
   });
 });
 

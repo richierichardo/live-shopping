@@ -24,6 +24,19 @@ export const FOREARM_LIMIT = 2.2;
 export const ARM_SEGMENT_GAP_RATIO = 0.08;
 /** @deprecated Use ARM_SEGMENT_GAP_RATIO. Kept so older imports keep compiling during the rename. */
 export const ARM_REACH_RATIO = ARM_SEGMENT_GAP_RATIO;
+/**
+ * Hint component perpendicular to shoulder→wrist below this fraction of L1 is
+ * treated as ambiguous (use continuity / fallback instead of the raw sign).
+ */
+export const BEND_HINT_AMBIGUOUS_RATIO = 1e-4;
+/**
+ * To flip bend side relative to the previous plane, the perpendicular hint
+ * must reach at least this fraction of L1. Blocks noise flips (~0.001 L1)
+ * while still allowing a clear intentional side change (~0.05+ L1).
+ */
+export const BEND_FLIP_STRENGTH_RATIO = 0.05;
+
+export type BendPlaneSource = "hint" | "memory" | "fallback";
 
 export type TargetClass = "reachable" | "too_far" | "too_close" | "clamped" | "low_confidence";
 export type ChainReachClass = "reachable" | "too_far" | "too_close";
@@ -88,6 +101,15 @@ export type ArmSolveResult = {
   /** |ray - locked| / locked for each segment. Quality only. */
   upperSegmentGap: number;
   forearmSegmentGap: number;
+  /**
+   * True when the wrist aim point differs from the caller's wrist target
+   * (chain-reach projection or degenerate zero-direction replacement).
+   * Separate from reachClass: reachable + aimReplaced means geometry allows
+   * a fold but the original target direction was undefined.
+   */
+  wristAimReplaced: boolean;
+  /** How the bend plane was chosen for this frame. */
+  bendPlaneSource: BendPlaneSource;
 };
 
 export type ScreenJointResidual = {
@@ -212,19 +234,95 @@ export function projectWristToChainReach(
   if (distance < 1e-8) {
     // Zero direction is ambiguous, but equal L1/L2 at the origin is still
     // geometrically reachable (|L1-L2|=0). Keep that class; only force a
-    // fallback aim point so the solver stays finite.
+    // fallback aim point so the solver stays finite. Callers must treat
+    // aimReplaced separately from "original target reached".
     const fallbackLen = Math.max(minR, maxR * 0.5, 1e-4);
     const fallback = new THREE.Vector3(0, -1, 0).multiplyScalar(fallbackLen);
-    return { point: origin.clone().add(fallback), reachClass, distance: 0 };
+    return {
+      point: origin.clone().add(fallback),
+      reachClass,
+      distance: 0,
+      aimReplaced: true,
+    };
   }
   const dir = delta.multiplyScalar(1 / distance);
   if (reachClass === "too_far") {
-    return { point: origin.clone().add(dir.clone().multiplyScalar(maxR)), reachClass, distance };
+    return {
+      point: origin.clone().add(dir.clone().multiplyScalar(maxR)),
+      reachClass,
+      distance,
+      aimReplaced: true,
+    };
   }
   if (reachClass === "too_close") {
-    return { point: origin.clone().add(dir.clone().multiplyScalar(Math.max(minR, 1e-4))), reachClass, distance };
+    return {
+      point: origin.clone().add(dir.clone().multiplyScalar(Math.max(minR, 1e-4))),
+      reachClass,
+      distance,
+      aimReplaced: true,
+    };
   }
-  return { point: wristTarget.clone(), reachClass, distance };
+  return { point: wristTarget.clone(), reachClass, distance, aimReplaced: false };
+}
+
+/** Component of `vector` orthogonal to a unit `axis`. */
+export function projectOrthogonalToAxis(vector: THREE.Vector3, axis: THREE.Vector3) {
+  return vector.clone().sub(axis.clone().multiplyScalar(vector.dot(axis)));
+}
+
+/** Deterministic unit vector perpendicular to a unit axis. */
+export function fallbackBendAxis(axis: THREE.Vector3) {
+  const helper = Math.abs(axis.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  const plane = projectOrthogonalToAxis(helper, axis);
+  if (plane.lengthSq() < 1e-8) plane.set(0, 0, 1);
+  return plane.normalize();
+}
+
+/**
+ * Resolve the bend-plane direction for two-bone IK.
+ * - Strong same-side hint → follow the hint.
+ * - Opposite-side hint below flip strength → keep continuity (blocks noise flips).
+ * - Opposite-side hint at/above flip strength → allow intentional side change.
+ * - Memory is always re-projected onto the *current* shoulder→wrist axis.
+ */
+export function resolveBendPlane(
+  axis: THREE.Vector3,
+  elbowHintFromOrigin: THREE.Vector3,
+  upperLength: number,
+  memory?: Pick<ArmSolverMemory, "bendPlane" | "hasBendPlane">,
+): { plane: THREE.Vector3; source: BendPlaneSource; hintStrength: number } {
+  const scale = Math.max(upperLength, 1e-4);
+  const ambiguous = BEND_HINT_AMBIGUOUS_RATIO * scale;
+  const flipMin = BEND_FLIP_STRENGTH_RATIO * scale;
+
+  const hintPlane = projectOrthogonalToAxis(elbowHintFromOrigin, axis);
+  const hintStrength = hintPlane.length();
+
+  let memPlane: THREE.Vector3 | null = null;
+  if (memory?.hasBendPlane) {
+    memPlane = projectOrthogonalToAxis(memory.bendPlane, axis);
+    if (memPlane.lengthSq() < 1e-8) memPlane = null;
+    else memPlane.normalize();
+  }
+
+  if (hintStrength >= ambiguous) {
+    const hintDir = hintPlane.normalize();
+    if (!memPlane) {
+      return { plane: hintDir, source: "hint", hintStrength };
+    }
+    if (hintDir.dot(memPlane) >= 0) {
+      return { plane: hintDir, source: "hint", hintStrength };
+    }
+    if (hintStrength >= flipMin) {
+      return { plane: hintDir, source: "hint", hintStrength };
+    }
+    return { plane: memPlane, source: "memory", hintStrength };
+  }
+
+  if (memPlane) {
+    return { plane: memPlane, source: "memory", hintStrength };
+  }
+  return { plane: fallbackBendAxis(axis), source: "fallback", hintStrength };
 }
 
 /**
@@ -232,6 +330,9 @@ export function projectWristToChainReach(
  * Wrist aim is already on the reachable sphere. Elbow hint is a pole only —
  * when it disagrees with locked lengths, the elbow moves onto the valid circle
  * so the forearm can still reach the wrist.
+ *
+ * Bend continuity: memory.bendPlane is re-projected onto the current axis
+ * before use. Tiny opposite-side hints are rejected until BEND_FLIP_STRENGTH_RATIO.
  */
 export function solveTwoBoneElbow(
   origin: THREE.Vector3,
@@ -252,23 +353,23 @@ export function solveTwoBoneElbow(
   const height = Math.sqrt(Math.max(upperLength * upperLength - along * along, 0));
 
   const hint = elbowHint.clone().sub(origin);
-  let plane = hint.clone().sub(axis.clone().multiplyScalar(hint.dot(axis)));
-  if (plane.lengthSq() < 1e-8 && memory?.hasBendPlane) {
-    plane.copy(memory.bendPlane);
-  }
-  if (plane.lengthSq() < 1e-8) {
-    const fallback = Math.abs(axis.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    plane.copy(fallback).sub(axis.clone().multiplyScalar(fallback.dot(axis)));
-  }
-  if (plane.lengthSq() < 1e-8) plane.set(0, 0, 1);
-  plane.normalize();
+  const resolved = resolveBendPlane(axis, hint, upperLength, memory);
+  const plane = resolved.plane;
   if (memory) {
     memory.bendPlane.copy(plane);
     memory.hasBendPlane = true;
   }
 
   const elbow = origin.clone().addScaledVector(axis, along).addScaledVector(plane, height);
-  return { elbow, plane, along, height, axis };
+  return {
+    elbow,
+    plane,
+    along,
+    height,
+    axis,
+    bendPlaneSource: resolved.source,
+    hintStrength: resolved.hintStrength,
+  };
 }
 
 /** Segment aim label: confidence and rotation clamp only. Not chain reach. */
@@ -374,6 +475,7 @@ export function solveArmChain(input: {
   );
   const wristAim = projected.point;
   const reachClass = projected.reachClass;
+  const wristAimReplaced = projected.aimReplaced;
   // Elbow hint is a pole. Analytical two-bone place puts the elbow on the
   // valid circle so a reachable wrist is not abandoned for an inconsistent hint.
   const twoBone = solveTwoBoneElbow(
@@ -462,6 +564,8 @@ export function solveArmChain(input: {
     forearmDirection: directionError(elbow, wrist, forearmRay),
     upperSegmentGap: segmentLengthGap(upperRay.length(), lengths.upperLength),
     forearmSegmentGap: segmentLengthGap(forearmRay.length(), lengths.forearmLength),
+    wristAimReplaced,
+    bendPlaneSource: twoBone.bendPlaneSource,
   };
 }
 
