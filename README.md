@@ -6,27 +6,27 @@ Data produk serta stok masih mock. Keranjang dan order demo disimpan di `localSt
 
 ## Status dan bukti pemeriksaan
 
-**Milestone saat ini: Fase 3A–3B parsial** (di atas 2A–2B). Rasio lengan memakai lebar bahu; jangkauan L1+L2 dengan proyeksi; limit rotasi 2,4 / 2,2. Rig memuat bone `wrist.L`/`wrist.R` dan skin cuff mengikuti panjang forearm. Profil torso GLB lebih lebar/dalam; ukuran on-screen tetap dari `groupScale` placement (bukan bump skala global). Coverage/occlusion baju asli = Fase 4, belum diklaim. Review QA Fase 1 belum lulus. Webcam INBook belum terverifikasi.
+**Milestone saat ini: Fase 2B parsial + 3A–3B parsial.** Rasio lengan memakai lebar bahu; IK dua ruas analitik (wrist prioritas, elbow sebagai pole); jangkauan L1+L2 dengan proyeksi; limit rotasi 2,4 / 2,2. Diagnostik cuff mengonversi vertex skinned mesh-local → world sebelum jarak ke wrist bone. Rig memuat `wrist.L`/`wrist.R`; skin cuff mengikuti forearm. Profil torso GLB lebih lebar/dalam; ukuran on-screen dari `groupScale` placement. Coverage/occlusion baju asli = Fase 4, belum diklaim. Review QA Fase 1 belum lulus. Webcam / INBook belum terverifikasi.
 
-Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`), 7 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak:
+Pengukuran `VID_20261204` pada daftar landmark yang sama (SHA `f8915abc…04b4`), 8 Desember 2026, 369 sampel, 348 frame dibandingkan, 21 ditolak (setelah two-bone IK):
 
 | Kolom | Bahu | Siku | Pergelangan | Cakupan |
 | --- | --- | --- | --- | --- |
-| Baseline torso | median 1,55% | median 16,77% | median 32,80% | 348 dibandingkan |
-| 2A rumus bahu + proyeksi jangkauan 2B | median 1,55% | median 6,28% | median 14,76% | 348 yang sama, 0 hilang |
+| Baseline torso (filtered→skeleton) | median 1,55% | median 24,50% | median 14,51% | 348 dibandingkan |
+| 2A rumus bahu + IK dua ruas 2B | median 1,55% | median 12,52% | median ~0% (p95 37,55%) | 348 yang sama, 0 hilang |
 
-Kelas jangkauan rantai pada 696 sisi: 225 `too_far`, 455 `reachable`, 15 `clamped`, 1 `low_confidence` (`too_close` 0 pada klip ini). Batas rotasi tetap 2,4 dan 2,2 radian. Bahu/siku residual 2A tidak berubah; pergelangan bergeser sedikit karena proyeksi. Jam replay memakai waktu media, jadi milidetik solver pada replay itu bukan waktu perangkat. Angka ini bukan hasil webcam INBook.
+Sebelum IK (commit `005de45`): torso wrist median 32,80% / bahu-path wrist 14,76%; elbow torso 16,77% / bahu-path 6,28%. Trade-off: wrist median turun, elbow residual naik saat landmark siku tidak konsisten dengan L1+L2. Kelas jangkauan tetap 225 `too_far`, 455 `reachable`, 15 `clamped`, 1 `low_confidence`. Batas rotasi 2,4 / 2,2. Jam replay = waktu media (bukan milidetik perangkat). Bukan hasil webcam INBook.
 
-Pemeriksaan pada working tree **7 Desember 2026**, setelah Fase 3A–3B:
+Pemeriksaan pada working tree **8 Desember 2026**, setelah perbaikan 2B:
 
 | Pemeriksaan | Hasil | Batas bukti |
 | --- | --- | --- |
-| `npm test` | Lulus: 19 berkas, 207/207 tes | Bukan pengukuran FPS perangkat / INBook |
+| `npm test` | Lulus: 19 berkas, 212/212 tes | Bukan pengukuran FPS perangkat / INBook |
 | `npm run typecheck` | Lulus | Konsistensi tipe |
 | `npm run build` | Lulus | Build produksi; bukan validasi visual |
-| Cuff mesh vs wrist bone | Teruji sintetis pada GLB + rebind runtime (`measureGlbSleeveFollowsForearm`) | Bukan bukti fotorealistis / ukuran cm |
-| Torso width/depth bind | Diperlebar di bake script; bahu bone tetap ~0,74 | `groupScale` live tetap volatil |
-| Visual GLB live | Cuplikan 3A terhambat jika jendela browser agent tersembunyi; bukti 2B di `plan/p04-*.png` | Folder `plan/` di-gitignore |
+| Cuff mesh vs wrist bone | World-space setelah `localToWorld`; transform parent non-identitas + GLB solve | Bukan bukti fotorealistis / ukuran cm |
+| Counterexample elbow tidak konsisten | Wrist residual &lt;5% panjang rantai pada skeleton Three.js | Sintetis; bukan video pengguna |
+| Visual GLB over video | Belum diambil pada sesi ini | Fixture MP4 ada; screenshot live belum |
 | Review QA Fase 1 | Belum direview | Bukan bukti lulus QA |
 
 Contoh angka fixture filter pada interval 0,016 detik: simpangan baku posisi diam turun dari **0,548 menjadi 0,352 px**, dan error 50 ms setelah gerakan cepat turun dari **71,893 menjadi 12,314 px**. Gerakan lambat memiliki waktu respons 63% yang meningkat dari **72 menjadi 88 ms**; perbaikan ini memiliki tradeoff, bukan percepatan semua gerakan. Angka lengkap untuk beberapa pola dan delta waktu ada di modul baseline tersebut.

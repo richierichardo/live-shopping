@@ -7,6 +7,8 @@ import {
   CUFF_MESH_USED,
   FIT_COORDINATE_CHAIN,
   FIT_UNIT_CHAIN,
+  measureGlbArmSolveAndCuff,
+  measureGlbCuffToWrist,
   measureGlbRestMetrics,
   measureGlbSleeveFollowsForearm,
   measureGlbSockets,
@@ -105,5 +107,73 @@ describe("fit unit map", () => {
     expect(measured.cuffToWristForearmScaled!).toBeLessThan(0.12);
     expect(measured.sleeveFollowsUpperLength).toBe(true);
     expect(measured.sleeveDeltaUpper).toBeGreaterThan(0.02);
+  });
+
+  it("keeps cuff–wrist world distance stable under rigid parent transforms", async () => {
+    const path = fileURLToPath(GLB);
+    const identity = await measureGlbCuffToWrist(path, { side: "L", forearmRatio: 1 });
+    const translated = await measureGlbCuffToWrist(path, {
+      side: "L",
+      forearmRatio: 1,
+      parent: { position: new THREE.Vector3(1.5, -0.7, 0.4) },
+    });
+    const rotated = await measureGlbCuffToWrist(path, {
+      side: "L",
+      forearmRatio: 1,
+      parent: { quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(0.4, -0.6, 0.25)) },
+    });
+    const scaled = await measureGlbCuffToWrist(path, {
+      side: "L",
+      forearmRatio: 1,
+      parent: { scale: 2 },
+    });
+    const combined = await measureGlbCuffToWrist(path, {
+      side: "R",
+      forearmRatio: 1.2,
+      parent: {
+        position: new THREE.Vector3(-0.8, 0.3, 1.1),
+        quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.3, 0.5, 0.1)),
+        scale: 1.5,
+      },
+    });
+    // Design offset stays small in world units at scale 1 (QA: ~0.03–0.04 class).
+    expect(identity.cuffToWristWorld).toBeGreaterThan(0.01);
+    expect(identity.cuffToWristWorld).toBeLessThan(0.12);
+    expect(translated.cuffToWristWorld).toBeCloseTo(identity.cuffToWristWorld, 3);
+    expect(rotated.cuffToWristWorld).toBeCloseTo(identity.cuffToWristWorld, 3);
+    // Uniform parent scale multiplies world distance.
+    expect(scaled.cuffToWristWorld).toBeCloseTo(identity.cuffToWristWorld * 2, 2);
+    expect(combined.cuffToWristWorld).toBeGreaterThan(0.01);
+    expect(combined.cuffToWristWorld).toBeLessThan(0.12 * 1.5 + 0.02);
+    expect(combined.cuffSamples).toBeGreaterThan(10);
+    // Independent wrist tip check: bone tip matches bind forearm offset.
+    expect(identity.wristBoneToBindTip).toBeLessThan(1e-4);
+  });
+
+  it("solves bent and inconsistent poses on the shipped GLB with cuff tracking", async () => {
+    const path = fileURLToPath(GLB);
+    for (const side of ["L", "R"] as const) {
+      const consistent = await measureGlbArmSolveAndCuff(path, { side });
+      expect(consistent.reachClass).toBe("reachable");
+      expect(consistent.wristResidual).toBeLessThan(0.02);
+      expect(consistent.cuffToWristWorld!).toBeLessThan(0.12);
+      expect(consistent.cuffSamples).toBeGreaterThan(10);
+
+      const inconsistent = await measureGlbArmSolveAndCuff(path, {
+        side,
+        inconsistentElbow: true,
+        parent: {
+          position: new THREE.Vector3(0.5, -0.2, 0.3),
+          quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(0.2, -0.3, 0.1)),
+          scale: 1.25,
+        },
+      });
+      expect(inconsistent.reachClass).toBe("reachable");
+      expect(inconsistent.wristResidual).toBeLessThan(0.05);
+      // Elbow hint residual is expected when the landmark elbow disagrees with L1+L2.
+      expect(inconsistent.elbowResidual).toBeGreaterThan(0.05);
+      // Parent scale multiplies world cuff distance; local design offset stays small.
+      expect(inconsistent.cuffToWristWorld!).toBeLessThan(0.12 * 1.25 + 0.02);
+    }
   });
 });

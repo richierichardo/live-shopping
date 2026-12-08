@@ -56,6 +56,9 @@ export type ArmSolverMemory = {
   forearm: THREE.Quaternion;
   hasUpper: boolean;
   hasForearm: boolean;
+  /** Unit bend-plane direction in root space (perp to origin→wrist). Continuity across frames. */
+  bendPlane: THREE.Vector3;
+  hasBendPlane: boolean;
 };
 
 export type ArmSolveResult = {
@@ -111,6 +114,8 @@ export function createArmSolverMemory(): ArmSolverMemory {
     forearm: new THREE.Quaternion(),
     hasUpper: false,
     hasForearm: false,
+    bendPlane: new THREE.Vector3(0, 0, 1),
+    hasBendPlane: false,
   };
 }
 
@@ -119,6 +124,8 @@ export function resetArmSolverMemory(memory: ArmSolverMemory) {
   memory.forearm.identity();
   memory.hasUpper = false;
   memory.hasForearm = false;
+  memory.bendPlane.set(0, 0, 1);
+  memory.hasBendPlane = false;
 }
 
 /** Wrist bone child of a forearm, if the rig includes one. */
@@ -203,8 +210,12 @@ export function projectWristToChainReach(
   const distance = delta.length();
   const reachClass = classifyChainReach(distance, upperLength, forearmLength);
   if (distance < 1e-8) {
-    const fallback = new THREE.Vector3(0, -1, 0).multiplyScalar(Math.max(minR, maxR * 0.5, 1e-4));
-    return { point: origin.clone().add(fallback), reachClass: "too_close" as ChainReachClass, distance: 0 };
+    // Zero direction is ambiguous, but equal L1/L2 at the origin is still
+    // geometrically reachable (|L1-L2|=0). Keep that class; only force a
+    // fallback aim point so the solver stays finite.
+    const fallbackLen = Math.max(minR, maxR * 0.5, 1e-4);
+    const fallback = new THREE.Vector3(0, -1, 0).multiplyScalar(fallbackLen);
+    return { point: origin.clone().add(fallback), reachClass, distance: 0 };
   }
   const dir = delta.multiplyScalar(1 / distance);
   if (reachClass === "too_far") {
@@ -214,6 +225,50 @@ export function projectWristToChainReach(
     return { point: origin.clone().add(dir.clone().multiplyScalar(Math.max(minR, 1e-4))), reachClass, distance };
   }
   return { point: wristTarget.clone(), reachClass, distance };
+}
+
+/**
+ * Analytical two-bone elbow in root space.
+ * Wrist aim is already on the reachable sphere. Elbow hint is a pole only —
+ * when it disagrees with locked lengths, the elbow moves onto the valid circle
+ * so the forearm can still reach the wrist.
+ */
+export function solveTwoBoneElbow(
+  origin: THREE.Vector3,
+  wristAim: THREE.Vector3,
+  elbowHint: THREE.Vector3,
+  upperLength: number,
+  forearmLength: number,
+  memory?: Pick<ArmSolverMemory, "bendPlane" | "hasBendPlane">,
+) {
+  const axisVec = wristAim.clone().sub(origin);
+  const d = Math.max(axisVec.length(), 1e-6);
+  const axis = axisVec.multiplyScalar(1 / d);
+  const along = THREE.MathUtils.clamp(
+    (upperLength * upperLength - forearmLength * forearmLength + d * d) / (2 * d),
+    -upperLength,
+    upperLength,
+  );
+  const height = Math.sqrt(Math.max(upperLength * upperLength - along * along, 0));
+
+  const hint = elbowHint.clone().sub(origin);
+  let plane = hint.clone().sub(axis.clone().multiplyScalar(hint.dot(axis)));
+  if (plane.lengthSq() < 1e-8 && memory?.hasBendPlane) {
+    plane.copy(memory.bendPlane);
+  }
+  if (plane.lengthSq() < 1e-8) {
+    const fallback = Math.abs(axis.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    plane.copy(fallback).sub(axis.clone().multiplyScalar(fallback.dot(axis)));
+  }
+  if (plane.lengthSq() < 1e-8) plane.set(0, 0, 1);
+  plane.normalize();
+  if (memory) {
+    memory.bendPlane.copy(plane);
+    memory.hasBendPlane = true;
+  }
+
+  const elbow = origin.clone().addScaledVector(axis, along).addScaledVector(plane, height);
+  return { elbow, plane, along, height, axis };
 }
 
 /** Segment aim label: confidence and rotation clamp only. Not chain reach. */
@@ -319,8 +374,18 @@ export function solveArmChain(input: {
   );
   const wristAim = projected.point;
   const reachClass = projected.reachClass;
-  const elbowAim = input.elbowTarget;
-  const upperRay = elbowAim.clone().sub(upperOrigin);
+  // Elbow hint is a pole. Analytical two-bone place puts the elbow on the
+  // valid circle so a reachable wrist is not abandoned for an inconsistent hint.
+  const twoBone = solveTwoBoneElbow(
+    upperOrigin,
+    wristAim,
+    input.elbowTarget,
+    lengths.upperLength,
+    lengths.forearmLength,
+    memory,
+  );
+  const elbowSolve = twoBone.elbow;
+  const upperRay = elbowSolve.clone().sub(upperOrigin);
   let upperClamped = false;
   let upperClampRad = 0;
   if (input.solveUpper) {
@@ -390,7 +455,8 @@ export function solveArmChain(input: {
     reachClass,
     upperClampRad,
     forearmClampRad,
-    upperEndpoint: elbow.distanceTo(elbowAim),
+    // Residuals against the caller's targets (elbow hint may disagree with the solved elbow).
+    upperEndpoint: elbow.distanceTo(input.elbowTarget),
     forearmEndpoint: wrist.distanceTo(input.wristTarget),
     upperDirection: directionError(upperAfter, elbow, upperRay),
     forearmDirection: directionError(elbow, wrist, forearmRay),

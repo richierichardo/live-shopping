@@ -330,12 +330,13 @@ describe("actual joint after the matrix update", () => {
     expect(gap.endpointGap).toBeCloseTo(0.25, 4);
     expect(gap.keptLength).toBe(locked);
 
+    const wristTarget = rayTarget.clone().add(new THREE.Vector3(0, -locked, 0));
     const solved = solveArmChain({
       chain,
       bind: built.bind.L,
       memory: createArmSolverMemory(),
       elbowTarget: rayTarget,
-      wristTarget: rayTarget.clone().add(new THREE.Vector3(0, -locked, 0)),
+      wristTarget,
       upperRatio: 1,
       forearmRatio: 1,
       dtSeconds: 1,
@@ -343,9 +344,11 @@ describe("actual joint after the matrix update", () => {
       solveUpper: true,
       solveForearm: true,
     });
+    // Locked length stays; two-bone IK leaves the inconsistent elbow hint (residual).
     expect(solved.upperActual).toBeCloseTo(locked, 3);
-    expect(solved.upperSegmentGap).toBeGreaterThan(0.08);
-    // Segment gap is quality only; it must not become too_far by itself.
+    expect(solved.upperEndpoint).toBeGreaterThan(0.08);
+    expect(solved.wrist.distanceTo(wristTarget)).toBeLessThan(0.05);
+    // Hint residual / segment quality must not become a reach label by itself.
     expect(solved.upperClass).not.toBe("too_far");
     expect(UPPER_ARM_LIMIT).toBe(2.4);
     expect(FOREARM_LIMIT).toBe(2.2);
@@ -383,23 +386,28 @@ describe("actual joint after the matrix update", () => {
     const built = rig();
     const chain = chainOf(built, "L");
     const origin = rootPoint(chain.root, chain.upper);
+    // Unequal segments so |L1-L2| > 0; wrist at the origin is then too_close.
+    const ratios = { upper: 1.3, forearm: 0.7 };
+    const minR = Math.abs(built.bind.L.upperLength * ratios.upper - built.bind.L.forearmLength * ratios.forearm);
     const solved = solveArmChain({
       chain,
       bind: built.bind.L,
       memory: createArmSolverMemory(),
       elbowTarget: origin.clone().add(new THREE.Vector3(-0.01, 0, 0)),
       wristTarget: origin.clone(),
-      upperRatio: 1,
-      forearmRatio: 1,
+      upperRatio: ratios.upper,
+      forearmRatio: ratios.forearm,
       dtSeconds: 1,
       quaternionTau: null,
       solveUpper: true,
       solveForearm: true,
     });
+    expect(minR).toBeGreaterThan(0.05);
     expect(solved.reachClass).toBe("too_close");
     expect(["too_close", "clamped"]).toContain(solved.sideClass);
     expect(Number.isFinite(solved.wrist.x + solved.wrist.y + solved.wrist.z)).toBe(true);
     expect(solved.upperActual).toBeCloseTo(solved.upperTarget, 3);
+    expect(solved.upperOrigin.distanceTo(solved.wrist)).toBeGreaterThan(minR * 0.9);
   });
 
   it("reports a clamped aim separately from a low-confidence segment", () => {
@@ -462,6 +470,99 @@ describe("actual joint after the matrix update", () => {
       expect(solved.forearmActual).toBeCloseTo(built.bind.L.forearmLength * 0.9, 3);
       const again = solve(chain, built.bind.L, targets.elbow, targets.wrist, ratios);
       expect(again.upperActual).toBeCloseTo(solved.upperActual, 3);
+    }
+  });
+
+  it("classifies equal-length zero reach as reachable while staying finite", () => {
+    // |L1-L2|=0 and wrist at the origin is geometrically reachable; orientation is ambiguous.
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const L = built.bind.L.upperLength;
+    // Force equal segments via ratios so minR is zero.
+    const ratios = {
+      upper: 1,
+      forearm: L / built.bind.L.forearmLength,
+    };
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: origin.clone().add(new THREE.Vector3(-1, 0, 0).multiplyScalar(L)),
+      wristTarget: origin.clone(),
+      upperRatio: ratios.upper,
+      forearmRatio: ratios.forearm,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.reachClass).toBe("reachable");
+    expect(Number.isFinite(solved.wrist.x + solved.wrist.y + solved.wrist.z)).toBe(true);
+    expect(solved.upperActual).toBeCloseTo(L, 3);
+    expect(solved.forearmActual).toBeCloseTo(L, 3);
+  });
+
+  it("reaches a geometrically reachable wrist when the elbow hint is inconsistent", () => {
+    // QA counterexample class: wrist inside L1+L2, no rotation clamp required, but an
+    // elbow-first aim left the wrist ~half a chain away. Two-bone IK must prefer wrist.
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const L1 = built.bind.L.upperLength;
+    const L2 = built.bind.L.forearmLength;
+    const chainLen = L1 + L2;
+    const wrist = origin.clone().add(new THREE.Vector3(0, -1, 0).multiplyScalar(chainLen * 0.65));
+    const inconsistentElbow = origin.clone().add(new THREE.Vector3(-1, 0, 0).multiplyScalar(L1));
+    expect(origin.distanceTo(wrist)).toBeLessThan(chainLen);
+    expect(origin.distanceTo(wrist)).toBeGreaterThan(Math.abs(L1 - L2));
+    const solved = solveArmChain({
+      chain,
+      bind: built.bind.L,
+      memory: createArmSolverMemory(),
+      elbowTarget: inconsistentElbow,
+      wristTarget: wrist,
+      upperRatio: 1,
+      forearmRatio: 1,
+      dtSeconds: 1,
+      quaternionTau: null,
+      solveUpper: true,
+      solveForearm: true,
+    });
+    expect(solved.reachClass).toBe("reachable");
+    expect(solved.sideClass).toBe("reachable");
+    expect(solved.upperClampRad).toBe(0);
+    expect(solved.forearmClampRad).toBe(0);
+    expect(solved.wrist.distanceTo(wrist)).toBeLessThan(POSITION_TOLERANCE * 20);
+    expect(solved.wrist.distanceTo(wrist) / chainLen).toBeLessThan(0.05);
+    // Elbow may leave the hint; that residual is expected and reported.
+    expect(solved.upperEndpoint).toBeGreaterThan(L1 * 0.2);
+  });
+
+  it("keeps bend-plane continuity for nearby frames near a straight arm", () => {
+    const built = rig();
+    const chain = chainOf(built, "L");
+    const origin = rootPoint(chain.root, chain.upper);
+    const memory = createArmSolverMemory();
+    const almost = origin.clone().add(new THREE.Vector3(-1, -0.05, 0.02).normalize().multiplyScalar(
+      built.bind.L.upperLength + built.bind.L.forearmLength * 0.98,
+    ));
+    const elbowA = origin.clone().add(new THREE.Vector3(-1, 0.2, 0.3).normalize().multiplyScalar(built.bind.L.upperLength));
+    const first = solveArmChain({
+      chain, bind: built.bind.L, memory, elbowTarget: elbowA, wristTarget: almost,
+      upperRatio: 1, forearmRatio: 1, dtSeconds: 1 / 30, quaternionTau: null,
+      solveUpper: true, solveForearm: true,
+    });
+    const elbowB = origin.clone().add(new THREE.Vector3(-1, 0.21, 0.29).normalize().multiplyScalar(built.bind.L.upperLength));
+    const second = solveArmChain({
+      chain, bind: built.bind.L, memory, elbowTarget: elbowB, wristTarget: almost.clone().add(new THREE.Vector3(0, -0.002, 0)),
+      upperRatio: 1, forearmRatio: 1, dtSeconds: 1 / 30, quaternionTau: null,
+      solveUpper: true, solveForearm: true,
+    });
+    const bendA = direction(first.upperOrigin, first.elbow).cross(direction(first.elbow, first.wrist));
+    const bendB = direction(second.upperOrigin, second.elbow).cross(direction(second.elbow, second.wrist));
+    if (bendA.lengthSq() > 1e-8 && bendB.lengthSq() > 1e-8) {
+      expect(bendA.normalize().dot(bendB.normalize())).toBeGreaterThan(0.85);
     }
   });
 });

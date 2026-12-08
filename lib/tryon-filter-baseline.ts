@@ -51,8 +51,8 @@ export const FILTER_AFTER: FilterMeasurement[] = [
  */
 // Re-pinned after 2B chain-reach projection in solveArmChain (still quieter than stacked slerp).
 export const BONE_STILL_STD = [
-  { dtSeconds: 0.016, baseline: 0.0021666561143367786, direct: 0.0018584110665029363 },
-  { dtSeconds: 0.05, baseline: 0.008303365263806378, direct: 0.00444026099089978 },
+  { dtSeconds: 0.016, baseline: 0.007726705309129345, direct: 0.002386519666486912 },
+  { dtSeconds: 0.05, baseline: 0.018317594923931497, direct: 0.005656668399373497 },
 ] as const;
 
 /** null snaps the solved quaternion. A number would be a shorter slerp, used only while the target changes. */

@@ -187,12 +187,17 @@ function skinLaneIndex(attr: THREE.BufferAttribute | THREE.InterleavedBufferAttr
         : attr.getW(vertex);
 }
 
-/** World-space centroid of sleeve vertices that weight primarily to the wrist bone. */
-function cuffCentroidWorld(sleeve: THREE.SkinnedMesh, wristBoneIndex: number) {
+/**
+ * World-space centroid of sleeve vertices that weight primarily to the wrist bone.
+ * `SkinnedMesh.getVertexPosition` returns skinned positions in mesh-local space;
+ * convert with `localToWorld` before comparing to a wrist bone world position.
+ */
+export function cuffCentroidWorld(sleeve: THREE.SkinnedMesh, wristBoneIndex: number) {
+  sleeve.updateWorldMatrix(true, false);
   const skinIndex = sleeve.geometry.getAttribute("skinIndex");
   const skinWeight = sleeve.geometry.getAttribute("skinWeight");
   const sum = new THREE.Vector3();
-  const skinned = new THREE.Vector3();
+  const skinnedLocal = new THREE.Vector3();
   let count = 0;
   for (let i = 0; i < skinIndex.count; i += 1) {
     let wristWeight = 0;
@@ -202,13 +207,13 @@ function cuffCentroidWorld(sleeve: THREE.SkinnedMesh, wristBoneIndex: number) {
       }
     }
     if (wristWeight < 0.7) continue;
-    // AttachedBindMode: getVertexPosition already returns world space.
-    sleeve.getVertexPosition(i, skinned);
-    sum.add(skinned);
+    sleeve.getVertexPosition(i, skinnedLocal);
+    sleeve.localToWorld(skinnedLocal);
+    sum.add(skinnedLocal);
     count += 1;
   }
   if (count === 0) return null;
-  return sum.multiplyScalar(1 / count);
+  return { centroid: sum.multiplyScalar(1 / count), samples: count };
 }
 
 /**
@@ -236,7 +241,14 @@ export async function measureGlbSleeveFollowsForearm(filePath: string, forearmRa
     const elbow = forearm.getWorldPosition(new THREE.Vector3());
     const box = new THREE.Box3().setFromObject(sleeve);
     const cuff = wristIndex >= 0 ? cuffCentroidWorld(sleeve, wristIndex) : null;
-    return { tip, elbow, box, cuff, cuffToWrist: cuff ? cuff.distanceTo(tip) : null };
+    return {
+      tip,
+      elbow,
+      box,
+      cuff: cuff?.centroid ?? null,
+      cuffSamples: cuff?.samples ?? 0,
+      cuffToWrist: cuff ? cuff.centroid.distanceTo(tip) : null,
+    };
   };
   const base = sample(1, 1);
   const forearmOnly = sample(1, forearmRatio);
@@ -269,6 +281,132 @@ export async function measureGlbSleeveFollowsForearm(filePath: string, forearmRa
       || sleeveDeltaForearm > tipDeltaForearm * 0.25,
     /** Upper ratio moves the elbow bone; skinned sleeve should move if weights bind to the chain. */
     sleeveFollowsUpperLength: sleeveDeltaUpper > tipDeltaUpper * 0.25,
+  };
+}
+
+export type CuffParentTransform = {
+  position?: THREE.Vector3;
+  quaternion?: THREE.Quaternion;
+  scale?: number;
+};
+
+/**
+ * Cuff↔wrist distance on the shipped GLB after runtime rebind, with an optional
+ * rigid parent transform. Independent check: wrist bone world vs skinned cuff
+ * centroid converted local→world (not a replay of the production expected value).
+ */
+export async function measureGlbCuffToWrist(
+  filePath: string,
+  options: { side?: "L" | "R"; forearmRatio?: number; parent?: CuffParentTransform } = {},
+) {
+  const side = options.side ?? "L";
+  const forearmRatio = options.forearmRatio ?? 1;
+  const gltf = await loadGlbScene(filePath);
+  const holder = new THREE.Group();
+  holder.name = "cuff_measure_parent";
+  holder.add(gltf.scene);
+  if (options.parent?.position) holder.position.copy(options.parent.position);
+  if (options.parent?.quaternion) holder.quaternion.copy(options.parent.quaternion);
+  if (options.parent?.scale !== undefined) holder.scale.setScalar(options.parent.scale);
+  prepareGlbForRuntimeMetrics(gltf.scene);
+  const forearm = findBone(gltf.scene, `forearm.${side}`);
+  const wristBone = findBone(gltf.scene, `wrist.${side}`);
+  const sleeve = meshByName(gltf.scene, side === "L" ? "sleeve_L" : "sleeve_R");
+  if (!forearm || !wristBone || !(sleeve instanceof THREE.SkinnedMesh)) {
+    throw new Error(`GLB missing forearm/wrist/sleeve for side ${side}`);
+  }
+  const bind = captureArmLengthBind(forearm);
+  applyArmLengths(forearm, bind, 1, forearmRatio);
+  holder.updateMatrixWorld(true);
+  sleeve.skeleton.update();
+  const wristIndex = sleeve.skeleton.bones.indexOf(wristBone);
+  if (wristIndex < 0) throw new Error("wrist bone is not in the rebound skeleton");
+  const cuff = cuffCentroidWorld(sleeve, wristIndex);
+  if (!cuff) throw new Error("no wrist-weighted cuff vertices");
+  const tip = wristBone.getWorldPosition(new THREE.Vector3());
+  // Independent mesh-local tip: bind wrist offset transformed by forearm only (no cuff path).
+  const tipFromBind = forearm.localToWorld(
+    bind.forearmRest.clone().normalize().multiplyScalar(bind.forearmLength * forearmRatio),
+  );
+  return {
+    side,
+    forearmRatio,
+    parentScale: options.parent?.scale ?? 1,
+    cuffSamples: cuff.samples,
+    cuffToWristWorld: cuff.centroid.distanceTo(tip),
+    wristBoneToBindTip: tip.distanceTo(tipFromBind),
+    unit: "world" as const,
+  };
+}
+
+/**
+ * Solve a bent pose on the shipped GLB (runtime rebind) and report skeleton
+ * residuals plus cuff↔wrist mesh error. Separates type-B (skeleton vs target)
+ * from type-C (cuff mesh vs wrist bone).
+ */
+export async function measureGlbArmSolveAndCuff(
+  filePath: string,
+  options: {
+    side?: "L" | "R";
+    parent?: CuffParentTransform;
+    /** When true, elbow hint disagrees with the reachable wrist. */
+    inconsistentElbow?: boolean;
+  } = {},
+) {
+  const side = options.side ?? "L";
+  const gltf = await loadGlbScene(filePath);
+  const holder = new THREE.Group();
+  holder.add(gltf.scene);
+  if (options.parent?.position) holder.position.copy(options.parent.position);
+  if (options.parent?.quaternion) holder.quaternion.copy(options.parent.quaternion);
+  if (options.parent?.scale !== undefined) holder.scale.setScalar(options.parent.scale);
+  const { bones } = prepareGlbForRuntimeMetrics(gltf.scene);
+  const shoulder = bones.get(`shoulder.${side}`)!;
+  const upper = bones.get(`upper_arm.${side}`)!;
+  const forearm = bones.get(`forearm.${side}`)!;
+  const wristBone = bones.get(`wrist.${side}`)!;
+  const sleeve = meshByName(gltf.scene, side === "L" ? "sleeve_L" : "sleeve_R");
+  if (!(sleeve instanceof THREE.SkinnedMesh)) throw new Error("sleeve mesh missing");
+  const root = bones.get("root") ?? gltf.scene;
+  const bind = captureArmLengthBind(forearm);
+  holder.updateMatrixWorld(true);
+  const origin = root.worldToLocal(upper.getWorldPosition(new THREE.Vector3()));
+  const out = side === "L" ? new THREE.Vector3(-1, -0.4, 0.2) : new THREE.Vector3(1, -0.4, 0.2);
+  const fore = new THREE.Vector3(0, -0.3, 1);
+  const elbowTarget = origin.clone().add(out.clone().normalize().multiplyScalar(bind.upperLength));
+  const wristTarget = elbowTarget.clone().add(fore.clone().normalize().multiplyScalar(bind.forearmLength));
+  const elbowHint = options.inconsistentElbow
+    ? origin.clone().add(new THREE.Vector3(side === "L" ? -1 : 1, 0, 0).multiplyScalar(bind.upperLength))
+    : elbowTarget;
+  const solved = solveArmChain({
+    chain: { root: root as THREE.Bone, shoulder, upper, forearm },
+    bind,
+    memory: createArmSolverMemory(),
+    elbowTarget: elbowHint,
+    wristTarget,
+    upperRatio: 1,
+    forearmRatio: 1,
+    dtSeconds: 1,
+    quaternionTau: null,
+    solveUpper: true,
+    solveForearm: true,
+  });
+  holder.updateMatrixWorld(true);
+  sleeve.skeleton.update();
+  const wristIndex = sleeve.skeleton.bones.indexOf(wristBone);
+  const cuff = cuffCentroidWorld(sleeve, wristIndex);
+  const tip = wristBone.getWorldPosition(new THREE.Vector3());
+  return {
+    side,
+    reachClass: solved.reachClass,
+    sideClass: solved.sideClass,
+    wristResidual: solved.wrist.distanceTo(wristTarget),
+    elbowResidual: solved.elbow.distanceTo(elbowHint),
+    cuffToWristWorld: cuff ? cuff.centroid.distanceTo(tip) : null,
+    cuffSamples: cuff?.samples ?? 0,
+    upperActual: solved.upperActual,
+    forearmActual: solved.forearmActual,
+    unit: "root-local / world" as const,
   };
 }
 

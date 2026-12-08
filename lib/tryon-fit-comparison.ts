@@ -1,7 +1,8 @@
 /**
  * Shoulder-reference replay on the same 348 compared frames as the torso baseline.
- * Wrist error is the forearm-tip anchor, not a cuff-mesh vertex.
- * Wrist medians refreshed after 2B L1+L2 reach projection; shoulder/elbow match the prior 2A table.
+ * Wrist error is the forearm-tip / wrist-bone anchor, not a cuff-mesh vertex.
+ * After two-bone IK, median wrist residual vs filtered targets collapses when the
+ * projected wrist is geometrically reachable; elbow residual rises (pole trade-off).
  * These numbers are the measured table. They are not an INBook result.
  */
 export const FIT_2A_ON_BASELINE = {
@@ -14,13 +15,13 @@ export const FIT_2A_ON_BASELINE = {
   stillMissing: 0,
   filteredSkeleton: {
     shoulder: { medianPx: 3.561175567749961, p95Px: 14.23815261108183, medianPct: 1.5515866013016544, p95Pct: 5.332031858492336, samples: 696 },
-    elbow: { medianPx: 14.658744401958327, p95Px: 72.07281116986361, medianPct: 6.2824193970649755, p95Pct: 26.575155708272863, samples: 696 },
-    wrist: { medianPx: 33.384806992034946, p95Px: 169.65460687603309, medianPct: 14.763905843709207, p95Pct: 63.35118056378922, samples: 696 },
+    elbow: { medianPx: 28.327674694168365, p95Px: 90.51151153110091, medianPct: 12.52094951681485, p95Pct: 35.00839212228166, samples: 696 },
+    wrist: { medianPx: 1.9065862296939058e-13, p95Px: 101.46651385828152, medianPct: 8.077163407225948e-14, p95Pct: 37.54890448620497, samples: 696 },
   },
   stillFilteredSkeleton: {
     shoulder: { medianPx: 1.9873193108402603, p95Px: 6.067424131596148, medianPct: 0.8435204205234442, p95Pct: 2.980059470341907, samples: 46 },
-    elbow: { medianPx: 15.782113645627794, p95Px: 56.68539702776963, medianPct: 6.639882867735112, p95Pct: 24.478209527522548, samples: 46 },
-    wrist: { medianPx: 36.612860690836875, p95Px: 141.30451794988392, medianPct: 15.717016552142523, p95Pct: 67.39404694370441, samples: 46 },
+    elbow: { medianPx: 29.499137376402846, p95Px: 67.05974309377378, medianPct: 12.52094951681485, p95Pct: 28.854489369402657, samples: 46 },
+    wrist: { medianPx: 1.7346558842822478e-13, p95Px: 117.89096782467253, medianPct: 7.280604316537759e-14, p95Pct: 65.01955736569339, samples: 46 },
   },
 } as const;
 
@@ -37,15 +38,15 @@ export const FIT_2B_ON_2A = {
   solverMedianMs: 0,
   solverP95Ms: 0,
   scenario: {
-    arm_down: { frames: 167, shoulderMedianPct: 1.5226037189911323, elbowMedianPct: 5.15260535805677, elbowP95Pct: 24.478209527522548, wristMedianPct: 13.618780041833864, wristP95Pct: 57.13705602199883 },
-    small_turn: { frames: 124, shoulderMedianPct: 2.201460179649428, elbowMedianPct: 6.276434122943066, elbowP95Pct: 30.154174470014887, wristMedianPct: 14.556268522206722, wristP95Pct: 64.41657751118711 },
-    fast: { frames: 207, shoulderMedianPct: 1.4749484911793067, elbowMedianPct: 6.6598588968373145, elbowP95Pct: 29.316845419497838, wristMedianPct: 14.556268522206722, wristP95Pct: 68.04954391355999 },
-    normal: { frames: 97, shoulderMedianPct: 1.6841375066688244, elbowMedianPct: 5.8609177086390485, elbowP95Pct: 21.705048090034268, wristMedianPct: 15.152096833431333, wristP95Pct: 52.279793889808246 },
-    hand_forward: { frames: 203, shoulderMedianPct: 1.5726024928917166, elbowMedianPct: 6.840008012111847, elbowP95Pct: 26.575155708272863, wristMedianPct: 14.394654917687017, wristP95Pct: 65.99431061810077 },
-    bent_elbow: { frames: 232, shoulderMedianPct: 1.4687566300586439, elbowMedianPct: 5.865561788231228, elbowP95Pct: 23.655324542803875, wristMedianPct: 10.70000648730907, wristP95Pct: 51.73069226244188 },
-    reverse: { frames: 9, shoulderMedianPct: 0.9427646399468383, elbowMedianPct: 6.386501248629588, elbowP95Pct: 23.655324542803875, wristMedianPct: 10.84190965865556, wristP95Pct: 47.750747754347884 },
-    raised: { frames: 113, shoulderMedianPct: 1.1609909157414091, elbowMedianPct: 9.494142439177661, elbowP95Pct: 32.43702368732394, wristMedianPct: 19.21885370878782, wristP95Pct: 79.49852890685044 },
-    still: { frames: 23, shoulderMedianPct: 0.8435204205234442, elbowMedianPct: 6.639882867735112, elbowP95Pct: 24.478209527522548, wristMedianPct: 15.717016552142523, wristP95Pct: 67.39404694370441 },
-    arms_crossed: { frames: 16, shoulderMedianPct: 0.849795973978929, elbowMedianPct: 5.73127874203248, elbowP95Pct: 11.35620173997775, wristMedianPct: 14.89279504825713, wristP95Pct: 21.458580586700627 },
+    arm_down: { frames: 167, shoulderMedianPct: 1.5226037189911323, elbowMedianPct: 8.795964154234934, elbowP95Pct: 29.860986636720956, wristMedianPct: 1.705041470183442, wristP95Pct: 54.78236701771165 },
+    small_turn: { frames: 124, shoulderMedianPct: 2.201460179649428, elbowMedianPct: 10.697070715896919, elbowP95Pct: 32.30727820158621, wristMedianPct: 9.173415483488202e-14, wristP95Pct: 54.78236701771165 },
+    fast: { frames: 207, shoulderMedianPct: 1.4749484911793067, elbowMedianPct: 13.568667822903663, elbowP95Pct: 40.16603343490103, wristMedianPct: 7.701265651878555e-14, wristP95Pct: 39.37892447307018 },
+    normal: { frames: 97, shoulderMedianPct: 1.6841375066688244, elbowMedianPct: 10.974970415953717, elbowP95Pct: 28.981722518889992, wristMedianPct: 1.042584774616442e-13, wristP95Pct: 37.54890448620497 },
+    hand_forward: { frames: 203, shoulderMedianPct: 1.5726024928917166, elbowMedianPct: 14.115680937934474, elbowP95Pct: 32.90720664817402, wristMedianPct: 6.538874173287697e-14, wristP95Pct: 16.59317980863731 },
+    bent_elbow: { frames: 232, shoulderMedianPct: 1.4687566300586439, elbowMedianPct: 12.249212417459606, elbowP95Pct: 35.00839212228166, wristMedianPct: 5.641449935997348e-14, wristP95Pct: 13.734182406176783 },
+    reverse: { frames: 9, shoulderMedianPct: 0.9427646399468383, elbowMedianPct: 13.188345261641473, elbowP95Pct: 40.16603343490103, wristMedianPct: 5.4433075414562527e-14, wristP95Pct: 23.28533066760811 },
+    raised: { frames: 113, shoulderMedianPct: 1.1609909157414091, elbowMedianPct: 19.12404196706953, elbowP95Pct: 47.053764299142905, wristMedianPct: 9.084908283045078e-14, wristP95Pct: 20.295582257477175 },
+    still: { frames: 23, shoulderMedianPct: 0.8435204205234442, elbowMedianPct: 12.52094951681485, elbowP95Pct: 28.854489369402657, wristMedianPct: 7.280604316537759e-14, wristP95Pct: 65.01955736569339 },
+    arms_crossed: { frames: 16, shoulderMedianPct: 0.849795973978929, elbowMedianPct: 16.068841019604076, elbowP95Pct: 21.59892602715964, wristMedianPct: 5.08503121675248e-14, wristP95Pct: 9.264162832891915e-14 },
   },
 } as const;

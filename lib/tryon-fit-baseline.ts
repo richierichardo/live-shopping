@@ -1,7 +1,8 @@
 /**
  * Residuals from one frozen GPU IMAGE replay of VID_20261204.
- * The older CPU/Python percentages stay a reproduction reference, not this result.
- * This run does not claim that elbow or wrist error improved.
+ * Refreshed after analytical two-bone IK (Phase 2B): wrist median drops;
+ * elbow residual rises when landmark elbow disagrees with locked L1+L2.
+ * These numbers are not an INBook device result.
  */
 export const FIT_LANDMARK_SHA256 = "f8915abc68ac3bfc117d69d71caa2dadc741cbcca49b9db2788c0b98f5d604b4";
 
@@ -27,14 +28,13 @@ export const FIT_REPLAY_BASELINE = {
     },
     filteredSkeleton: {
       shoulder: { medianPx: 3.561175567749961, p95Px: 14.23815261108183, medianPct: 1.5515866013016544, p95Pct: 5.332031858492336, samples: 696 },
-      elbow: { medianPx: 39.278304388068136, p95Px: 77.18757235366853, medianPct: 16.771697243543805, p95Pct: 31.569978784066393, samples: 696 },
-      // Wrist medians refreshed after 2B chain-reach projection (shoulder/elbow unchanged).
-      wrist: { medianPx: 74.91581918385373, p95Px: 165.30916175921018, medianPct: 32.79905457937517, p95Pct: 67.50250897185649, samples: 696 },
+      elbow: { medianPx: 57.07455456351633, p95Px: 120.46069853118146, medianPct: 24.501373797725662, p95Pct: 52.33127872133934, samples: 696 },
+      wrist: { medianPx: 32.599068595052934, p95Px: 158.95074422124083, medianPct: 14.508685592425815, p95Pct: 65.63754641456245, samples: 696 },
     },
     rawSkeleton: {
       shoulder: { medianPx: 6.605172600849111, p95Px: 17.181262772240466, medianPct: 2.791388079521064, p95Pct: 6.760063492275694, samples: 696 },
-      elbow: { medianPx: 41.39265492162988, p95Px: 79.36566305470203, medianPct: 17.271538462407626, p95Pct: 31.2315593354287, samples: 696 },
-      wrist: { medianPx: 76.18447193257644, p95Px: 165.52410517050336, medianPct: 33.4287956809331, p95Pct: 66.6245673685259, samples: 696 },
+      elbow: { medianPx: 57.716147840955784, p95Px: 122.92707803448033, medianPct: 24.893159872105556, p95Pct: 52.9512349881082, samples: 696 },
+      wrist: { medianPx: 33.906668724046696, p95Px: 159.66226030272577, medianPct: 14.98394424747454, p95Pct: 65.2940182053894, samples: 696 },
     },
   },
   still: {
@@ -45,13 +45,13 @@ export const FIT_REPLAY_BASELINE = {
     },
     filteredSkeleton: {
       shoulder: { medianPx: 1.9873193108402603, p95Px: 6.067424131596148, medianPct: 0.8435204205234442, p95Pct: 2.980059470341907, samples: 46 },
-      elbow: { medianPx: 29.521769477890647, p95Px: 73.30483284533283, medianPct: 12.441052632796199, p95Pct: 38.15264450805293, samples: 46 },
-      wrist: { medianPx: 77.32824310030513, p95Px: 171.6586395624843, medianPct: 32.79905457937517, p95Pct: 101.05769102285562, samples: 46 },
+      elbow: { medianPx: 39.910539534395824, p95Px: 78.19380360459819, medianPct: 16.902253164010485, p95Pct: 40.697185654229116, samples: 46 },
+      wrist: { medianPx: 62.80951057429984, p95Px: 171.4651248243218, medianPct: 26.640881556795303, p95Pct: 99.01858986843189, samples: 46 },
     },
     rawSkeleton: {
       shoulder: { medianPx: 7.426596106096053, p95Px: 13.289672885964988, medianPct: 3.1634938354437154, p95Pct: 6.825366357040874, samples: 46 },
-      elbow: { medianPx: 30.506555693859426, p95Px: 81.1832319852033, medianPct: 12.613098797439475, p95Pct: 46.11472069360019, samples: 46 },
-      wrist: { medianPx: 79.46776014842565, p95Px: 195.64323450896123, medianPct: 32.85637093947887, p95Pct: 116.52605794771756, samples: 46 },
+      elbow: { medianPx: 39.573527674105996, p95Px: 82.70802794061298, medianPct: 16.97579375118896, p95Pct: 46.9808544736801, samples: 46 },
+      wrist: { medianPx: 64.69633284936259, p95Px: 195.46413649909883, medianPct: 26.75671384118139, p95Pct: 114.27593004431014, samples: 46 },
     },
   },
 } as const;
